@@ -20,12 +20,21 @@ grants. The program (`scraper-cli`) is the `scraper` binary.
 
 ## Publish (author side)
 
-```sh
-cd blood-scraper
-git add -A && git commit -m "feat: initial library + cli"
-git tag v0.1.0
-git push -u origin main --tags
-```
+Releases are automated by [Knope](https://knope-dev.github.io/) from
+conventional-commit messages:
+
+- Every push to `master` runs the **Create Release PR** workflow, which bumps
+  the `version` in `lib/package.blood` and `cli/package.blood` and updates
+  `CHANGELOG.md` based on the commits since the last tag, and opens a
+  `chore: prepare release X.Y.Z` pull request.
+- Merging that PR runs the **Release** workflow, which creates the `vX.Y.Z`
+  tag and a GitHub Release (what makes the package installable).
+
+Tag/version come from `knope.toml`; keep commit messages conventional
+(`feat:`, `fix:`, `chore:`, with `!` or `BREAKING CHANGE:` for breaking
+changes) so the version bump is right.
+
+Manual publishing (if ever needed): `git tag vX.Y.Z && git push --tags`.
 
 For a subfolder package (e.g. the library under `lib/`), consumers use
 `--path lib`.
@@ -35,8 +44,8 @@ For a subfolder package (e.g. the library under `lib/`), consumers use
 Simplest — the CLI writes the `Dep` and refreshes the lock:
 
 ```sh
-blood pkg add github:owner/blood-scraper@v0.2.0 --path lib # the library (recommended)
-blood pkg add github:owner/blood-scraper@v0.2.0 --path cli # the CLI program
+blood pkg add github:owner/blood-scraper@vX.Y.Z --path lib # the library (recommended)
+blood pkg add github:owner/blood-scraper@vX.Y.Z --path cli # the CLI program
 blood pkg add github:owner/blood-scraper@<40-or-64-hex-sha> --path lib # pin a commit
 ```
 
@@ -46,7 +55,7 @@ Resulting manifest (single-package, `.Git` in the repo root):
 Package {
     name: "myapp"
     deps: [
-        Dep { name: "scraper", source: .Git { url: "https://github.com/owner/blood-scraper", tag: "v0.1.0" } }
+        Dep { name: "scraper", source: .Git { url: "https://github.com/owner/blood-scraper", tag: "vX.Y.Z" } }
     ]
 }
 ```
@@ -54,7 +63,7 @@ Package {
 With a subfolder library:
 
 ```blood
-Dep { name: "scraper", source: .Git { url: "https://github.com/owner/blood-scraper", tag: "v0.1.0", path: "lib" } }
+Dep { name: "scraper", source: .Git { url: "https://github.com/owner/blood-scraper", tag: "vX.Y.Z", path: "lib" } }
 ```
 
 Local development (no push needed):
