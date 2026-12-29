@@ -10,7 +10,12 @@
       "extra-files": [
         {
           "type": "generic",
-          "path": "package.blood",
+          "path": "lib/package.blood",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "generic",
+          "path": "cli/package.blood",
           "jsonpath": "$.package.version"
         }
       ]

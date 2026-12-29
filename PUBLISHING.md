@@ -4,38 +4,25 @@ Blood has a package manager (`blood pkg`, `package.blood`, `package.lock`) but
 **no central registry**. Packages are fetched from git (tag or commit SHA) or a
 local path. Publishing is just: push the repo and tag a release.
 
-## Recommended shape: a library package + a program workspace member
+## Layout: library package + program package
 
-The current project is a **binary** package (`entry: "scraper.main"`). Others
-can still depend on it, but a binary `entry` requires access grants wherever it
-is fetched, so the clean way to publish is to split the library from the CLI.
+This repo is a Blood workspace with two packages:
 
 ```
 blood-scraper/
-  workspace.blood          # Workspace { members: ["lib", "cli"] }
-  lib/
-    package.blood          # Package { name: "scraper" }  (no entry: it is a library)
-    api.blood              # namespace scraper.api — re-exports the public surface
-    ... (or move html/css/match/tree/tokenizer/... here)
-  cli/
-    package.blood          # Package { name: "scraper.cli", entry: "scraper.cli.main", deps: [Dep { name: "scraper" }] }
-    main.blood             # the current main.blood, calling scraper.api
-  tests/
-  README.md
+  workspace.blood        # Workspace { members: ["lib", "cli"] }
+  lib/package.blood      # Package { name: "scraper", version, deps: [html] }  (library, no entry)
+  cli/package.blood      # Package { name: "scraper-cli", entry: "scraper.main", deps: [scraper] }
 ```
 
-`blood new mylib --lib` scaffolds a library package. A `main` in the library
-package has to be granted its access wherever it is fetched, and one that
-provides a host layer is refused there — so keep `main` out of the library.
-
-If you prefer to keep one package for now, that also works: consumers can depend
-on it, but they must grant the access its `main` needs. See "Caveats" below.
+The library (`scraper`) has no `main`, so it can be depended on with no access
+grants. The program (`scraper-cli`) is the `scraper` binary.
 
 ## Publish (author side)
 
 ```sh
 cd blood-scraper
-git add -A && git commit -m "scraper: initial Blood port"
+git add -A && git commit -m "feat: initial library + cli"
 git tag v0.1.0
 git push -u origin main --tags
 ```
@@ -48,9 +35,9 @@ For a subfolder package (e.g. the library under `lib/`), consumers use
 Simplest — the CLI writes the `Dep` and refreshes the lock:
 
 ```sh
-blood pkg add github:owner/blood-scraper@v0.1.0            # whole repo is the package
-blood pkg add github:owner/blood-scraper@v0.1.0 --path lib # package in subfolder
-blood pkg add github:owner/blood-scraper@<40-or-64-hex-sha> # pin an exact commit
+blood pkg add github:owner/blood-scraper@v0.2.0 --path lib # the library (recommended)
+blood pkg add github:owner/blood-scraper@v0.2.0 --path cli # the CLI program
+blood pkg add github:owner/blood-scraper@<40-or-64-hex-sha> --path lib # pin a commit
 ```
 
 Resulting manifest (single-package, `.Git` in the repo root):
