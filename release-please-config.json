@@ -2,25 +2,12 @@
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "release-type": "simple",
   "bump-minor-pre-major": true,
-  "bump-patch-for-minor-pre-major": false,
   "packages": {
     ".": {
       "release-type": "simple",
       "package-name": "scraper",
       "changelog-path": "CHANGELOG.md",
-      "include-component-in-tag": false,
-      "extra-files": [
-        {
-          "type": "generic",
-          "path": "lib/package.blood",
-          "jsonpath": "$.package.version"
-        },
-        {
-          "type": "generic",
-          "path": "cli/package.blood",
-          "jsonpath": "$.package.version"
-        }
-      ]
+      "include-component-in-tag": false
     }
   }
 }
