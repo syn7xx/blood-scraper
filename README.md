@@ -44,10 +44,15 @@ scraper -H 'a[href^="/docs"]' page.html
 ```sh
 blood check
 blood test
-blood build -o ./scraper
+blood build scraper.main -o ./scraper
 ```
 
 ## Layout
+
+This is a Blood workspace with two packages: `lib/` (the library, package name
+`scraper`) and `cli/` (the program, package name `scraper-cli`).
+
+Library (`lib/`):
 
 | File | Role |
 | --- | --- |
@@ -60,9 +65,28 @@ blood build -o ./scraper
 | `html.blood` | the `Html` API: `parse_document`, `parse_fragment`, `element_html`, `inner_html`, `text`, `attr`, … |
 | `css.blood` | CSS selector parser (types, `#id`, `.class`, attributes, `:nth-*`, `:not`/`:is`/`:where`/`:has`, groups) |
 | `match.blood` | selector matching over the tree |
+
+Program (`cli/`):
+
+| File | Role |
+| --- | --- |
 | `cli.blood` | getopts-compatible option parsing |
 | `app.blood` | reads input, prints matches, embeds the man page |
 | `main.blood` | the program entry |
+
+## Using it as a library
+
+Depend on the `lib` package and call the `Html` API:
+
+```sh
+blood pkg add github:syn7xx/blood-scraper@v0.2.0 --path lib
+```
+
+```blood
+let h = scraper.html.parse_document(source)
+let root = scraper.html.root_element(h)
+let sel = scraper.css.parse("a[href]")?
+```
 
 ## Testing
 
@@ -70,8 +94,8 @@ blood build -o ./scraper
 blood test          # unit and integration tests, inline in the modules
 ```
 
-`tests.blood` runs golden tests: every fixture in `tests/cases/*.html` is parsed
-and its serialized root `<html>` element is compared byte-for-byte to the
+`lib/tests.blood` runs golden tests: every fixture in `tests/cases/*.html` is
+parsed and its serialized root `<html>` element is compared byte-for-byte to the
 checked-in snapshot in `tests/golden/*.expected`. These lock in the
 tree-construction and serializer behaviour. To refresh a snapshot after an
 intentional change, regenerate the `.expected` file from the new output.
