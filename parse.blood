@@ -1,0 +1,2203 @@
+namespace scraper.parse
+
+/// Element groups used by the "in body" start-tag switch.
+priv fn block_element(name: str) -> bool {
+    match name {
+        "address" => true
+        "article" => true
+        "aside" => true
+        "blockquote" => true
+        "center" => true
+        "details" => true
+        "dialog" => true
+        "dir" => true
+        "div" => true
+        "dl" => true
+        "fieldset" => true
+        "figcaption" => true
+        "figure" => true
+        "footer" => true
+        "header" => true
+        "hgroup" => true
+        "main" => true
+        "menu" => true
+        "nav" => true
+        "ol" => true
+        "p" => true
+        "section" => true
+        "summary" => true
+        "ul" => true
+        _ => false
+    }
+}
+
+priv fn heading(name: str) -> bool {
+    match name {
+        "h1" => true
+        "h2" => true
+        "h3" => true
+        "h4" => true
+        "h5" => true
+        "h6" => true
+        _ => false
+    }
+}
+
+/// Parses `document` as a full HTML document.
+pub fn document(document: str) -> scraper.tree.Doc {
+    run(mut scraper.builder.start(document, false))
+}
+
+/// Parses `document` as an HTML fragment (contents of a `<body>`).
+pub fn fragment(document: str) -> scraper.tree.Doc {
+    run(mut scraper.builder.start(document, true))
+}
+
+/// Drives the tree construction until the tokenizer reaches EOF.
+pub fn run(mut b: scraper.builder.Builder) -> scraper.tree.Doc {
+    let guard: u64 = 0
+    let running = true
+    while running {
+        guard += 1u64
+        if guard > 10000000 {
+            running = false
+        } else {
+            let tok = if b.pending.len() > 0 {
+                let head = b.pending[0].clone()
+                scraper.vecops.remove_at(mut b.pending, 0)
+                head
+            } else {
+                // `<![CDATA[` opens a section only in foreign content: the
+                // tokenizer asks the builder for the current node's namespace.
+                let cur = scraper.builder.current(b)
+                b.tok.cdata_ok = cur != scraper.tree.NIL && b.doc.nodes[cur].ns != 0
+                scraper.tokenizer.next(mut b.tok)
+            }
+            if tok.kind is .Eof {
+                // EOF still runs through the insertion modes: that is how an
+                // empty input grows its `<html>`, `<head>` and `<body>`.
+                dispatch(mut b, tok)
+                running = false
+            } else {
+                dispatch(mut b, tok)
+            }
+        }
+    }
+    std.mem.replace(mut b.doc, scraper.tree.new_document())
+}
+
+priv fn dispatch(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) {
+    let again = true
+    let reread = tok.clone()
+    let rounds: u64 = 0
+    while again {
+        rounds += 1u64
+        if rounds > 64 {
+            again = false
+        } else {
+            let (again2, next) = step(mut b, reread)
+            again = again2
+            reread = next
+        }
+    }
+}
+
+/// Processes one token in the current insertion mode. Returns whether the
+/// token must be reprocessed (and the token to use).
+priv fn step(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if !b.bypass_foreign && is_foreign(b, tok) {
+        // In foreign content a U+0000 becomes U+FFFD text (step_foreign's
+        // `NullCharacterToken => append_text("\u{fffd}")`).
+        let tok = if tok.kind is .Null {
+            scraper.tokenizer.Token { kind: .Text, text: "\u{fffd}", ..tok.clone() }
+        } else {
+            tok.clone()
+        }
+        return step_foreign(mut b, tok)
+    }
+    b.bypass_foreign = false
+    let tok = split_leading_whitespace(mut b, tok)
+    match b.mode {
+        .Initial => initial(mut b, tok)
+        .BeforeHtml => before_html(mut b, tok)
+        .BeforeHead => before_head(mut b, tok)
+        .InHead => in_head(mut b, tok)
+        .AfterHead => after_head(mut b, tok)
+        .InBody => in_body(mut b, tok)
+        .Text => text_mode(mut b, tok)
+        .InTable => in_table(mut b, tok)
+        .InTableText => in_table_text(mut b, tok)
+        .InCaption => in_caption(mut b, tok)
+        .InColumnGroup => in_column_group(mut b, tok)
+        .InTableBody => in_table_body(mut b, tok)
+        .InRow => in_row(mut b, tok)
+        .InCell => in_cell(mut b, tok)
+        .InSelect => in_select(mut b, tok)
+        .InSelectInTable => in_select_in_table(mut b, tok)
+        .InTemplate => in_template(mut b, tok)
+        .InFrameset => in_frameset(mut b, tok)
+        .AfterFrameset => after_frameset(mut b, tok)
+        .AfterAfterFrameset => after_after_frameset(mut b, tok)
+        .AfterBody => after_body(mut b, tok)
+        .AfterAfterBody => after_after_body(mut b, tok)
+    }
+}
+
+/// The spec's leading-whitespace split: in the head-ish modes a text token is cut
+/// into its leading run of one class (all whitespace or no whitespace) and the
+/// rest is queued as a fresh unsplit token. This is what makes leading
+/// whitespace before `<html>`/`<p>` disappear, as browsers do.
+priv fn split_leading_whitespace(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> scraper.tokenizer.Token {
+    if !(tok.kind is .Text) {
+        return tok.clone()
+    }
+    if !splits_whitespace(b.mode) {
+        return tok.clone()
+    }
+    if tok.text.len() == 0 {
+        return tok.clone()
+    }
+    let ws = scraper.textcase.is_ws(tok.text.byte(0))
+    let end = leading_run_end(tok.text, ws)
+    if end >= tok.text.len() {
+        return tok.clone()
+    }
+    let rest = scraper.tokenizer.Token { text: tok.text[end..].clone(), ..tok.clone() }
+    b.pending.push(rest)
+    scraper.tokenizer.Token { text: tok.text[0..end].clone(), ..tok.clone() }
+}
+
+/// Index where the leading run of `ws`-class bytes ends in `text`.
+priv fn leading_run_end(text: str, ws: bool) -> u64 {
+    let i = 0
+    while i < text.len() {
+        if scraper.textcase.is_ws(text.byte(i)) != ws {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+/// Modes whose character-token handling splits leading whitespace.
+priv fn splits_whitespace(mode: scraper.builder.Mode) -> bool {
+    match mode {
+        .Initial => true
+        .BeforeHtml => true
+        .BeforeHead => true
+        .InHead => true
+        .AfterHead => true
+        .InColumnGroup => true
+        .InFrameset => true
+        .AfterFrameset => true
+        .AfterAfterFrameset => true
+        .AfterBody => true
+        .AfterAfterBody => true
+        _ => false
+    }
+}
+
+priv fn reprocess(tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    (true, tok.clone())
+}
+
+priv fn done() -> (bool, scraper.tokenizer.Token) {
+    (false, scraper.tokenizer.eof_token())
+}
+
+priv fn is_ws_text(b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> bool {
+    if !(tok.kind is .Text) {
+        return false
+    }
+    for i in 0..tok.text.len() {
+        if !scraper.textcase.is_ws(tok.text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits a leading newline off text, for `pre`/`textarea`.
+priv fn strip_lf(b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> scraper.tokenizer.Token {
+    if !b.skip_lf {
+        return tok.clone()
+    }
+    if !(tok.kind is .Text) || tok.text.len() == 0 {
+        return tok.clone()
+    }
+    if tok.text.byte(0) == '\n' {
+        return scraper.tokenizer.Token { text: tok.text[1..].clone(), ..tok.clone() }
+    }
+    tok.clone()
+}
+
+priv fn initial(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .Doctype {
+        // A doctype of name `html` (no forced quirks) leaves standards mode;
+        // anything else keeps quirks mode. `force_quirks` is not reachable
+        // here: the tokenizer drops a tag that never closes.
+        b.quirks = !scraper.textcase.eq_ci(tok.name, "html") || tok.name.len() == 0
+        let id = scraper.tree.create(mut b.doc, .Doctype, b.doc.root)
+        scraper.tree.set_name(mut b.doc, id, tok.name)
+        scraper.tree.set_text(mut b.doc, id, doctrine_text(tok))
+        b.mode = .BeforeHtml
+        return done()
+    }
+    if tok.kind is .Comment {
+        let id = scraper.tree.create(mut b.doc, .Comment, b.doc.root)
+        scraper.tree.set_text(mut b.doc, id, tok.text)
+        return done()
+    }
+    if tok.kind is .Null {
+        // A NUL token is not whitespace: it forces quirks mode and reprocesses
+        // in BeforeHtml, exactly like the spec's null-character catch-all.
+        b.quirks = true
+        b.mode = .BeforeHtml
+        return reprocess(tok)
+    }
+    if is_ws_text(b, tok) {
+        return done()
+    }
+    b.mode = .BeforeHtml
+    reprocess(tok)
+}
+
+priv fn doctrine_text(tok: scraper.tokenizer.Token) -> str {
+    if tok.public_id.len() == 0 && tok.system_id.len() == 0 {
+        return ""
+    }
+    let out = ""
+    if tok.public_id.len() > 0 {
+        out.push("public:")
+        out.push(tok.public_id)
+    }
+    if tok.system_id.len() > 0 {
+        if out.len() > 0 {
+            out.push(" ")
+        }
+        out.push("system:")
+        out.push(tok.system_id)
+    }
+    out
+}
+
+priv fn before_html(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .Comment {
+        let id = scraper.tree.create(mut b.doc, .Comment, b.doc.root)
+        scraper.tree.set_text(mut b.doc, id, tok.text)
+        return done()
+    }
+    if is_ws_text(b, tok) {
+        return done()
+    }
+    if tok.kind is .StartTag && tok.name == "html" {
+        let id = scraper.tree.create(mut b.doc, .Element, b.doc.root)
+        scraper.tree.set_name(mut b.doc, id, "html")
+        for a in tok.attrs {
+            scraper.tree.add_attr(mut b.doc, id, a.name, a.value)
+        }
+        b.stack.push(id)
+        b.mode = .BeforeHead
+        return done()
+    }
+    if tok.kind is .EndTag && !(tok.name == "head" || tok.name == "body" || tok.name == "html" || tok.name == "br") {
+        return done()
+    }
+    let id = scraper.tree.create(mut b.doc, .Element, b.doc.root)
+    scraper.tree.set_name(mut b.doc, id, "html")
+    b.stack.push(id)
+    b.mode = .BeforeHead
+    reprocess(tok)
+}
+
+priv fn before_head(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if is_ws_text(b, tok) {
+        return done()
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag && tok.name == "html" {
+        return in_body(mut b, tok)
+    }
+    if tok.kind is .StartTag && tok.name == "head" {
+        let id = scraper.builder.insert_element(mut b, "head", tok.attrs)
+        b.head = id
+        b.mode = .InHead
+        return done()
+    }
+    if tok.kind is .EndTag && !(tok.name == "head" || tok.name == "body" || tok.name == "html" || tok.name == "br") {
+        return done()
+    }
+    let id = scraper.builder.insert_element(mut b, "head", [])
+    b.head = id
+    b.mode = .InHead
+    reprocess(tok)
+}
+
+priv fn in_head(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if is_ws_text(b, tok) {
+        scraper.builder.insert_text(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag {
+        let name = tok.name.clone()
+        if name == "html" {
+            return in_body(mut b, tok)
+        }
+        if head_void(name) {
+            let _id = scraper.builder.insert_element(mut b, name, tok.attrs)
+            scraper.builder.pop(mut b)
+            return done()
+        }
+        if name == "title" {
+            return raw_element(mut b, tok, .Rcdata, true)
+        }
+        if name == "script" || name == "style" || name == "noframes" || name == "noscript" {
+            return raw_element(mut b, tok, .RawText, true)
+        }
+        if name == "template" {
+            let _id = scraper.builder.insert_element(mut b, "template", tok.attrs)
+            scraper.builder.push_fmt_entry(mut b, .Marker)
+            b.frameset_ok = false
+            b.mode = .InTemplate
+            b.template_modes.push(.InTemplate)
+            return done()
+        }
+        if name == "head" {
+            return done()
+        }
+        // Anything else: leave the head.
+        if b.head != scraper.tree.NIL && scraper.builder.current(b) == b.head {
+            scraper.builder.pop(mut b)
+        }
+        b.mode = .AfterHead
+        return reprocess(tok)
+    }
+    if tok.kind is .EndTag {
+        if tok.name == "head" {
+            if b.head != scraper.tree.NIL {
+                scraper.builder.pop_until(mut b, "head")
+            }
+            b.mode = .AfterHead
+            return done()
+        }
+        if tok.name == "template" {
+            // the spec checks for any open template element,
+            // not a scope check: a table cell or foreign element in between is
+            // not a barrier.
+            if scraper.builder.stack_index(b, "template") != scraper.tree.NIL {
+                scraper.builder.generate_implied(mut b, "")
+                scraper.builder.pop_until(mut b, "template")
+                scraper.builder.clear_fmt_to_marker(mut b)
+                if b.template_modes.len() > 0 {
+                    let _dropped = b.template_modes.pop() ?? .InTemplate
+                }
+                scraper.builder.reset_mode(mut b)
+            }
+            return done()
+        }
+        if !(tok.name == "body" || tok.name == "html" || tok.name == "br") {
+            return done()
+        }
+    }
+    if b.head != scraper.tree.NIL && scraper.builder.current(b) == b.head {
+        scraper.builder.pop(mut b)
+    }
+    b.mode = .AfterHead
+    reprocess(tok)
+}
+
+priv fn head_void(name: str) -> bool {
+    match name {
+        "base" => true
+        "basefont" => true
+        "bgsound" => true
+        "link" => true
+        "meta" => true
+        _ => false
+    }
+}
+
+/// Inserts an element whose content the tokenizer reads raw, then switches to
+/// `Text` mode until the matching end tag.
+priv fn raw_element(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token, raw: scraper.tokenizer.RawMode, push_fmt_marker: bool) -> (bool, scraper.tokenizer.Token) {
+    let _id = scraper.builder.insert_element(mut b, tok.name, tok.attrs)
+    scraper.tokenizer.enter_raw(mut b.tok, tok.name, raw)
+    b.saved_mode = b.mode
+    b.mode = .Text
+    done()
+}
+
+priv fn after_head(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if is_ws_text(b, tok) {
+        scraper.builder.insert_text(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag {
+        let name = tok.name.clone()
+        if name == "html" {
+            return in_body(mut b, tok)
+        }
+        if name == "body" {
+            scraper.builder.insert_element(mut b, "body", tok.attrs)
+            b.frameset_ok = false
+            b.mode = .InBody
+            return done()
+        }
+        if name == "frameset" {
+            scraper.builder.insert_element(mut b, "frameset", tok.attrs)
+            b.frameset_ok = false
+            b.mode = .InFrameset
+            return done()
+        }
+        if scraper.consts.is_head_only(name) {
+            // Process with the head back on the stack.
+            let head = b.head
+            if head != scraper.tree.NIL {
+                b.stack.push(head)
+                let r = in_head(mut b, tok)
+                // in_head pops the head when it falls through; make sure it is gone.
+                let i = b.stack.len()
+                loop {
+                    if i == 0 {
+                        i = b.stack.len()
+                        break
+                    }
+                    i -= 1
+                    if b.stack[i] == head {
+                        scraper.vecops.remove_at(mut b.stack, i)
+                        i = 0
+                    }
+                    if i == 0 {
+                        i = b.stack.len()
+                        break
+                    }
+                }
+                b.mode = .AfterHead
+                return r
+            }
+        }
+        if name == "head" {
+            return done()
+        }
+    }
+    if tok.kind is .EndTag {
+        if tok.name == "template" {
+            return in_head(mut b, tok)
+        }
+        if !(tok.name == "body" || tok.name == "html" || tok.name == "br") {
+            return done()
+        }
+    }
+    scraper.builder.insert_element(mut b, "body", [])
+    b.mode = .InBody
+    reprocess(tok)
+}
+
+priv fn text_mode(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    let tok = strip_lf(b, tok)
+    b.skip_lf = false
+    if tok.kind is .Text {
+        if tok.text.len() == 0 {
+            return done()
+        }
+        scraper.builder.insert_text(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .EndTag {
+        scraper.builder.pop(mut b)
+        b.mode = b.saved_mode
+        return done()
+    }
+    if tok.kind is .Eof {
+        // EOF inside raw text: pop, restore the mode, and reprocess the EOF
+        // there, so `</body>` etc. are still emitted.
+        scraper.builder.pop(mut b)
+        b.mode = b.saved_mode
+        return reprocess(tok)
+    }
+    done()
+}
+
+priv fn in_body(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    let tok = strip_lf(b, tok)
+    b.skip_lf = false
+    if tok.kind is .Text {
+        // A leading newline stripped from empty text leaves nothing to insert:
+        // the spec returns early once the character token is empty, so
+        // it never reconstructs the active formatting elements.
+        if tok.text.len() == 0 {
+            return done()
+        }
+        return body_text(mut b, tok)
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag {
+        return body_start(mut b, tok)
+    }
+    if tok.kind is .EndTag {
+        return body_end(mut b, tok)
+    }
+    if tok.kind is .Eof {
+        // the spec: an open template is closed via InTemplate at EOF.
+        if b.template_modes.len() > 0 {
+            return in_template(mut b, tok)
+        }
+    }
+    done()
+}
+
+priv fn body_text(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    scraper.builder.reconstruct(mut b)
+    scraper.builder.insert_text(mut b, tok.text)
+    if !is_ws_text(b, tok) {
+        b.frameset_ok = false
+    }
+    done()
+}
+
+priv fn body_start(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    let name = tok.name.clone()
+    if name == "html" {
+        if scraper.builder.stack_index(b, "html") != scraper.tree.NIL {
+            let html = b.stack[0]
+            scraper.builder.merge_attrs(mut b, html, tok.attrs)
+        }
+        return done()
+    }
+    if name == "body" {
+        let bi = scraper.builder.stack_index(b, "body")
+        if bi != scraper.tree.NIL && b.stack.len() > 1 {
+            scraper.builder.merge_attrs(mut b, b.stack[bi], tok.attrs)
+            b.frameset_ok = false
+        }
+        return done()
+    }
+    if name == "frameset" {
+        // the spec: only if frameset_ok; remove the body, truncate the stack to
+        // <html>, insert the frameset and switch to InFrameset.
+        if !b.frameset_ok {
+            return done()
+        }
+        let body = scraper.builder.stack_index(b, "body")
+        if body == scraper.tree.NIL {
+            return done()
+        }
+        let body_id = b.stack[body]
+        scraper.tree.detach(mut b.doc, body_id)
+        while b.stack.len() > 1 {
+            let _dropped = b.stack.pop() ?? 0
+        }
+        scraper.builder.insert_element(mut b, "frameset", tok.attrs)
+        b.mode = .InFrameset
+        return done()
+    }
+    if scraper.consts.is_head_only(name) {
+        return in_head(mut b, tok)
+    }
+    if block_element(name) {
+        scraper.builder.close_p(mut b)
+        scraper.builder.insert_element(mut b, name, tok.attrs)
+        return done()
+    }
+    if heading(name) {
+        scraper.builder.close_p(mut b)
+        if heading(scraper.builder.current_name(b)) {
+            scraper.builder.pop(mut b)
+        }
+        scraper.builder.insert_element(mut b, name, tok.attrs)
+        return done()
+    }
+    if name == "pre" || name == "listing" {
+        scraper.builder.close_p(mut b)
+        scraper.builder.insert_element(mut b, name, tok.attrs)
+        b.skip_lf = true
+        b.frameset_ok = false
+        return done()
+    }
+    if name == "form" {
+        let template_open = scraper.builder.stack_index(b, "template") != scraper.tree.NIL
+        if b.form != scraper.tree.NIL && !template_open {
+            return done()
+        }
+        scraper.builder.close_p(mut b)
+        let id = scraper.builder.insert_element(mut b, "form", tok.attrs)
+        if !template_open {
+            b.form = id
+        }
+        return done()
+    }
+    if name == "li" {
+        return list_item(mut b, tok, "li")
+    }
+    if name == "dd" || name == "dt" {
+        return list_item(mut b, tok, name)
+    }
+    if name == "plaintext" {
+        scraper.builder.close_p(mut b)
+        scraper.builder.insert_element(mut b, "plaintext", tok.attrs)
+        scraper.tokenizer.enter_raw(mut b.tok, "plaintext", .PlainText)
+        return done()
+    }
+    if name == "button" {
+        if scraper.builder.in_default_scope(b, "button") {
+            scraper.builder.generate_implied(mut b, "")
+            scraper.builder.pop_until(mut b, "button")
+        }
+        scraper.builder.reconstruct(mut b)
+        scraper.builder.insert_element(mut b, "button", tok.attrs)
+        b.frameset_ok = false
+        return done()
+    }
+    if name == "a" {
+        // the spec's misnested-<a> handling: run the adoption agency for
+        // the open `<a>`, then drop it from the formatting list and the stack.
+        let fi = scraper.builder.fmt_index(b, "a")
+        if fi != scraper.tree.NIL {
+            let old = scraper.builder.fmt_node(b, fi)
+            scraper.builder.adoption(mut b, "a")
+            let fi2 = scraper.builder.fmt_index_of_pub(b, old)
+            if fi2 != scraper.tree.NIL {
+                scraper.builder.remove_fmt(mut b, fi2)
+            }
+            remove_from_stack(mut b, old)
+        }
+        scraper.builder.reconstruct(mut b)
+        let id = scraper.builder.insert_element(mut b, "a", tok.attrs)
+        scraper.builder.push_fmt(mut b, id)
+        return done()
+    }
+    if scraper.consts.is_formatting(name) {
+        if name == "nobr" {
+            scraper.builder.reconstruct(mut b)
+            if scraper.builder.in_default_scope(b, "nobr") {
+                scraper.builder.adoption(mut b, "nobr")
+                scraper.builder.reconstruct(mut b)
+            }
+            let id = scraper.builder.insert_element(mut b, "nobr", tok.attrs)
+            scraper.builder.push_fmt(mut b, id)
+            return done()
+        }
+        scraper.builder.reconstruct(mut b)
+        let id = scraper.builder.insert_element(mut b, name, tok.attrs)
+        scraper.builder.push_fmt(mut b, id)
+        return done()
+    }
+    if name == "applet" || name == "marquee" || name == "object" {
+        scraper.builder.reconstruct(mut b)
+        scraper.builder.insert_element(mut b, name, tok.attrs)
+        scraper.builder.push_fmt_entry(mut b, .Marker)
+        b.frameset_ok = false
+        return done()
+    }
+    if name == "table" {
+        if !b.quirks {
+            scraper.builder.close_p(mut b)
+        }
+        scraper.builder.insert_element(mut b, "table", tok.attrs)
+        b.frameset_ok = false
+        b.mode = .InTable
+        return done()
+    }
+    if name == "area" || name == "br" || name == "embed" || name == "img" || name == "keygen" || name == "wbr" || name == "image" {
+        let real = if name == "image" { "img" } else { name }
+        scraper.builder.reconstruct(mut b)
+        let _id = scraper.builder.insert_element(mut b, real, tok.attrs)
+        scraper.builder.pop(mut b)
+        b.frameset_ok = false
+        return done()
+    }
+    if name == "input" {
+        scraper.builder.reconstruct(mut b)
+        let hidden = is_hidden_input(tok)
+        let _id = scraper.builder.insert_element(mut b, "input", tok.attrs)
+        scraper.builder.pop(mut b)
+        if !hidden {
+            b.frameset_ok = false
+        }
+        return done()
+    }
+    if name == "param" || name == "source" || name == "track" {
+        scraper.builder.insert_element(mut b, name, tok.attrs)
+        scraper.builder.pop(mut b)
+        return done()
+    }
+    if name == "hr" {
+        scraper.builder.close_p(mut b)
+        scraper.builder.insert_element(mut b, "hr", tok.attrs)
+        scraper.builder.pop(mut b)
+        b.frameset_ok = false
+        return done()
+    }
+    if name == "textarea" {
+        scraper.builder.insert_element(mut b, "textarea", tok.attrs)
+        scraper.tokenizer.enter_raw(mut b.tok, "textarea", .Rcdata)
+        b.skip_lf = true
+        b.saved_mode = b.mode
+        b.mode = .Text
+        b.frameset_ok = false
+        return done()
+    }
+    if name == "xmp" {
+        scraper.builder.close_p(mut b)
+        scraper.builder.reconstruct(mut b)
+        b.frameset_ok = false
+        return raw_element(mut b, tok, .RawText, false)
+    }
+    if name == "iframe" || name == "noembed" || name == "noframes" || name == "noscript" {
+        b.frameset_ok = false
+        return raw_element(mut b, tok, .RawText, false)
+    }
+    if name == "select" {
+        scraper.builder.reconstruct(mut b)
+        scraper.builder.insert_element(mut b, "select", tok.attrs)
+        b.frameset_ok = false
+        if b.mode is .InTable || b.mode is .InCaption || b.mode is .InTableBody || b.mode is .InRow || b.mode is .InCell {
+            b.mode = .InSelectInTable
+        } else {
+            b.mode = .InSelect
+        }
+        return done()
+    }
+    if name == "optgroup" || name == "option" {
+        if scraper.builder.current_name(b) == "option" {
+            scraper.builder.pop(mut b)
+        }
+        scraper.builder.reconstruct(mut b)
+        scraper.builder.insert_element(mut b, name, tok.attrs)
+        return done()
+    }
+    if name == "rb" || name == "rtc" {
+        if scraper.builder.in_default_scope(b, "ruby") {
+            scraper.builder.generate_implied(mut b, "")
+        }
+        scraper.builder.insert_element(mut b, name, tok.attrs)
+        return done()
+    }
+    if name == "rp" || name == "rt" {
+        if scraper.builder.in_default_scope(b, "ruby") {
+            scraper.builder.generate_implied(mut b, "rtc")
+        }
+        scraper.builder.insert_element(mut b, name, tok.attrs)
+        return done()
+    }
+    if name == "math" || name == "svg" {
+        return enter_foreign(mut b, tok, if name == "math" { 2 } else { 1 })
+    }
+    if name == "caption" || name == "col" || name == "colgroup" || name == "frame" || name == "head" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr" {
+        return done()
+    }
+    // Anything else: an ordinary element.
+    scraper.builder.reconstruct(mut b)
+    let _id = scraper.builder.insert_element(mut b, name, tok.attrs)
+    if tok.self_closing && foreign_context(b) {
+        scraper.builder.pop(mut b)
+    }
+    done()
+}
+
+priv fn is_hidden_input(tok: scraper.tokenizer.Token) -> bool {
+    for a in tok.attrs {
+        if a.name == "type" && scraper.textcase.eq_ci(a.value, "hidden") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn foreign_context(b: scraper.builder.Builder) -> bool {
+    let c = scraper.builder.current(b)
+    if c == scraper.tree.NIL {
+        return false
+    }
+    match b.doc.nodes[c].name {
+        "svg" => true
+        "math" => true
+        _ => false
+    }
+}
+
+/// The `enter_foreign` rule: adjust attributes, insert with the namespace,
+/// and pop immediately when self-closing.
+priv fn enter_foreign(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token, ns: u8) -> (bool, scraper.tokenizer.Token) {
+    let attrs = tok.attrs.clone()
+    if ns == 1 {
+        attrs = adjust_svg_attrs(attrs)
+    } else if ns == 2 {
+        attrs = adjust_mathml_attrs(attrs)
+    }
+    attrs = adjust_foreign_attrs_ns(attrs)
+    if tok.self_closing {
+        let _id = scraper.builder.insert_foreign(mut b, tok.name, attrs, ns, false)
+    } else {
+        let _id = scraper.builder.insert_foreign(mut b, tok.name, attrs, ns, true)
+    }
+    done()
+}
+
+/// True when the token is handled by the foreign-content rules.
+pub fn is_foreign(b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> bool {
+    if tok.kind is .Eof {
+        return false
+    }
+    let c = scraper.builder.current(b)
+    if c == scraper.tree.NIL {
+        return false
+    }
+    let node_ns = b.doc.nodes[c].ns
+    if node_ns == 0 {
+        return false
+    }
+    let name = b.doc.nodes[c].name.clone()
+    // MathML text integration points only exist in the MathML namespace; an
+    // SVG `<mi>` (say) is just an ordinary foreign element.
+    if node_ns == 2 && mathml_text_point(name) {
+        if tok.kind is .Text || tok.kind is .Null {
+            return false
+        }
+        if tok.kind is .StartTag && !(tok.name == "mglyph" || tok.name == "malignmark") {
+            return false
+        }
+    }
+    if node_ns == 1 && svg_html_point(name) {
+        if tok.kind is .Text || tok.kind is .Null || tok.kind is .StartTag {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mathml_text_point(name: str) -> bool {
+    match name {
+        "mi" => true
+        "mo" => true
+        "mn" => true
+        "ms" => true
+        "mtext" => true
+        _ => false
+    }
+}
+
+priv fn svg_html_point(name: str) -> bool {
+    match name {
+        "foreignObject" => true
+        "desc" => true
+        "title" => true
+        _ => false
+    }
+}
+
+/// The `step_foreign` rules.
+pub fn step_foreign(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .Text {
+        let ws_only = {
+            let only = true
+            for i in 0..tok.text.len() {
+                if !scraper.textcase.is_ws(tok.text.byte(i)) {
+                    only = false
+                }
+            }
+            only
+        }
+        if !ws_only {
+            b.frameset_ok = false
+        }
+        scraper.builder.insert_text(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag {
+        if break_out_foreign(tok.name, tok.attrs) {
+            return unexpected_foreign(mut b, tok)
+        }
+    }
+    if tok.kind is .EndTag {
+        // `</br>` and `</p>` in foreign content break out to HTML, like the
+        // start-tag break-out list does.
+        if tok.name == "br" || tok.name == "p" {
+            return unexpected_foreign(mut b, tok)
+        }
+        return foreign_end(mut b, tok)
+    }
+    if tok.kind is .StartTag {
+        return foreign_start(mut b, tok, true)
+    }
+    done()
+}
+
+/// Start tags that break out of foreign content back into HTML.
+priv fn break_out_foreign(name: str, attrs: Vec<scraper.tree.Attr>) -> bool {
+    if name == "font" {
+        for a in attrs {
+            if a.name == "color" || a.name == "face" || a.name == "size" {
+                return true
+            }
+        }
+        return false
+    }
+    match name {
+        "b" => true
+        "big" => true
+        "blockquote" => true
+        "body" => true
+        "br" => true
+        "center" => true
+        "code" => true
+        "dd" => true
+        "div" => true
+        "dl" => true
+        "dt" => true
+        "em" => true
+        "embed" => true
+        "h1" => true
+        "h2" => true
+        "h3" => true
+        "h4" => true
+        "h5" => true
+        "h6" => true
+        "head" => true
+        "hr" => true
+        "i" => true
+        "img" => true
+        "li" => true
+        "listing" => true
+        "menu" => true
+        "meta" => true
+        "nobr" => true
+        "ol" => true
+        "p" => true
+        "pre" => true
+        "ruby" => true
+        "s" => true
+        "small" => true
+        "span" => true
+        "strong" => true
+        "strike" => true
+        "sub" => true
+        "sup" => true
+        "table" => true
+        "tt" => true
+        "u" => true
+        "ul" => true
+        "var" => true
+        _ => false
+    }
+}
+
+/// Pops foreign elements until an HTML element (or integration point) is
+/// current, then re-runs the token in the current insertion mode.
+priv fn unexpected_foreign(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    loop {
+        let c = scraper.builder.current(b)
+        if c == scraper.tree.NIL {
+            return reprocess(tok)
+        }
+        let name = b.doc.nodes[c].name.clone()
+        let ns = b.doc.nodes[c].ns
+        let is_point = (ns == 1 && svg_html_point(name)) || (ns == 2 && mathml_text_point(name))
+        if ns == 0 || is_point {
+            b.bypass_foreign = true
+            return reprocess(tok)
+        }
+        scraper.builder.pop(mut b)
+    }
+    reprocess(tok)
+}
+
+priv fn foreign_start(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token, push_it: bool) -> (bool, scraper.tokenizer.Token) {
+    let c = scraper.builder.current(b)
+    let ns = if c == scraper.tree.NIL { 0 } else { b.doc.nodes[c].ns }
+    let attrs = tok.attrs.clone()
+    let name = tok.name.clone()
+    if ns == 1 {
+        name = scraper.consts.svg_tag(tok.name) ?? tok.name.clone()
+        attrs = adjust_svg_attrs(attrs)
+    } else if ns == 2 {
+        attrs = adjust_mathml_attrs(attrs)
+    }
+    attrs = adjust_foreign_attrs_ns(attrs)
+    if tok.self_closing {
+        let _id = scraper.builder.insert_foreign(mut b, name, attrs, ns, false)
+    } else {
+        let _id = scraper.builder.insert_foreign(mut b, name, attrs, ns, push_it)
+    }
+    done()
+}
+
+/// The `</...>` rule in foreign content.
+priv fn foreign_end(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    let first = true
+    if b.stack.len() == 0 {
+        return done()
+    }
+    let idx = b.stack.len() - 1
+    let _began = false
+    loop {
+        if idx == 0 {
+            return done()
+        }
+        let node = b.stack[idx]
+        let html = b.doc.nodes[node].ns == 0
+        let eq = scraper.textcase.eq_ci(b.doc.nodes[node].name, tok.name)
+        if !first && html {
+            b.bypass_foreign = true
+            return reprocess(tok)
+        }
+        if eq {
+            // Truncate the stack below the matching element.
+            while b.stack.len() > idx {
+                scraper.builder.pop(mut b)
+            }
+            return done()
+        }
+        if first {
+            first = false
+        }
+        idx -= 1
+    }
+    done()
+}
+
+/// Applies the NamespacedAttribute fixups (xlink:, xml:, xmlns).
+priv fn adjust_foreign_attrs_ns(attrs: Vec<scraper.tree.Attr>) -> Vec<scraper.tree.Attr> {
+    let out = []
+    for a in attrs {
+        let adj = scraper.consts.foreign_attr(a.name) ?? a.name.clone()
+        out.push(scraper.tree.Attr { name: adj, value: a.value.clone() })
+    }
+    out
+}
+
+/// Applies the SVG attribute adjustments to a foreign element's attributes.
+priv fn adjust_svg_attrs(attrs: Vec<scraper.tree.Attr>) -> Vec<scraper.tree.Attr> {
+    let out = []
+    for a in attrs {
+        let adj = scraper.consts.svg_attr(a.name) ?? a.name.clone()
+        out.push(scraper.tree.Attr { name: adj, value: a.value.clone() })
+    }
+    out
+}
+
+/// MathML needs only `definitionURL`.
+priv fn adjust_mathml_attrs(attrs: Vec<scraper.tree.Attr>) -> Vec<scraper.tree.Attr> {
+    let out = []
+    for a in attrs {
+        let adj = if a.name == "definitionurl" { "definitionURL" } else { a.name.clone() }
+        out.push(scraper.tree.Attr { name: adj, value: a.value.clone() })
+    }
+    out
+}
+
+/// Applies the SVG attribute adjustments to a foreign element's attributes.
+priv fn fix_foreign_attrs(attrs: Vec<scraper.tree.Attr>) -> Vec<scraper.tree.Attr> {
+    let out = []
+    for a in attrs {
+        let adj = scraper.consts.svg_attr(a.name) ?? a.name.clone()
+        out.push(scraper.tree.Attr { name: adj, value: a.value.clone() })
+    }
+    out
+}
+
+priv fn list_item(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token, name: str) -> (bool, scraper.tokenizer.Token) {
+    b.frameset_ok = false
+    let i = b.stack.len()
+    let stop = false
+    while !stop && i > 0 {
+        i -= 1
+        let node = b.stack[i]
+        let n = b.doc.nodes[node].name.clone()
+        // `dd`/`dt` look for either tag; `li` only for `li`.
+        let matches = if name == "li" { n == "li" } else { n == "dd" || n == "dt" }
+        if matches {
+            scraper.builder.generate_implied(mut b, n)
+            scraper.builder.pop_until(mut b, n)
+            stop = true
+        } else if scraper.builder.node_is_special(b, node) && !(n == "address" || n == "div" || n == "p") {
+            stop = true
+        }
+    }
+    scraper.builder.close_p(mut b)
+    scraper.builder.insert_element(mut b, name, tok.attrs)
+    done()
+}
+
+priv fn remove_from_stack(mut b: scraper.builder.Builder, id: u64) {
+    let i = 0
+    while i < b.stack.len() {
+        if b.stack[i] == id {
+            scraper.vecops.remove_at(mut b.stack, i)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn body_end(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    let name = tok.name.clone()
+    if name == "body" {
+        if scraper.builder.in_default_scope(b, "body") {
+            b.mode = .AfterBody
+        }
+        return done()
+    }
+    if name == "html" {
+        if scraper.builder.in_default_scope(b, "body") {
+            b.mode = .AfterBody
+            return reprocess(tok)
+        }
+        return done()
+    }
+    if name == "template" {
+        return in_head(mut b, tok)
+    }
+    if block_end(name) {
+        if scraper.builder.in_default_scope(b, name) {
+            scraper.builder.generate_implied(mut b, "")
+            scraper.builder.pop_until(mut b, name)
+        }
+        return done()
+    }
+    if name == "form" {
+        if scraper.builder.stack_index(b, "template") != scraper.tree.NIL {
+            // Inside a template the form-element pointer is not used: pop the
+            // open form directly.
+            if scraper.builder.in_default_scope(b, "form") {
+                scraper.builder.generate_implied(mut b, "")
+                scraper.builder.pop_until(mut b, "form")
+            }
+            return done()
+        }
+        let node = b.form
+        b.form = scraper.tree.NIL
+        if node != scraper.tree.NIL && scraper.builder.node_in_default_scope(b, node) {
+            scraper.builder.generate_implied(mut b, "")
+            remove_from_stack(mut b, node)
+        }
+        return done()
+    }
+    if name == "p" {
+        if !scraper.builder.in_button_scope(b, "p") {
+            scraper.builder.insert_element(mut b, "p", [])
+        }
+        scraper.builder.close_p(mut b)
+        return done()
+    }
+    if name == "li" {
+        if scraper.builder.in_list_scope(b, "li") {
+            scraper.builder.generate_implied(mut b, "li")
+            scraper.builder.pop_until(mut b, "li")
+        }
+        return done()
+    }
+    if name == "dd" || name == "dt" {
+        if scraper.builder.in_default_scope(b, name) {
+            scraper.builder.generate_implied(mut b, name)
+            scraper.builder.pop_until(mut b, name)
+        }
+        return done()
+    }
+    if heading(name) {
+        let any = false
+        for h in ["h1", "h2", "h3", "h4", "h5", "h6"] {
+            if scraper.builder.in_default_scope(b, h) {
+                any = true
+            }
+        }
+        if any {
+            scraper.builder.generate_implied(mut b, "")
+            scraper.builder.pop_until_any(mut b, ["h1", "h2", "h3", "h4", "h5", "h6"])
+        }
+        return done()
+    }
+    if scraper.consts.is_formatting(name) {
+        scraper.builder.adoption(mut b, name)
+        return done()
+    }
+    if name == "applet" || name == "marquee" || name == "object" {
+        if scraper.builder.in_default_scope(b, name) {
+            scraper.builder.generate_implied(mut b, "")
+            scraper.builder.pop_until(mut b, name)
+            scraper.builder.clear_fmt_to_marker(mut b)
+        }
+        return done()
+    }
+    if name == "br" {
+        scraper.builder.reconstruct(mut b)
+        scraper.builder.insert_element(mut b, "br", [])
+        scraper.builder.pop(mut b)
+        return done()
+    }
+    scraper.builder.any_other_end_tag(mut b, name)
+    done()
+}
+
+priv fn block_end(name: str) -> bool {
+    match name {
+        "address" => true
+        "article" => true
+        "aside" => true
+        "blockquote" => true
+        "button" => true
+        "center" => true
+        "details" => true
+        "dialog" => true
+        "dir" => true
+        "div" => true
+        "dl" => true
+        "fieldset" => true
+        "figcaption" => true
+        "figure" => true
+        "footer" => true
+        "header" => true
+        "hgroup" => true
+        "listing" => true
+        "main" => true
+        "menu" => true
+        "nav" => true
+        "ol" => true
+        "pre" => true
+        "section" => true
+        "summary" => true
+        "ul" => true
+        _ => false
+    }
+}
+
+/// Pops until only table-context elements remain on the stack.
+priv fn clear_to_table_context(mut b: scraper.builder.Builder) {
+    loop {
+        let n = scraper.builder.current_name(b)
+        if n == "table" || n == "template" || n == "html" || n == "" {
+            return
+        }
+        scraper.builder.pop(mut b)
+    }
+    ()
+}
+
+priv fn clear_to_table_body_context(mut b: scraper.builder.Builder) {
+    loop {
+        let n = scraper.builder.current_name(b)
+        if n == "tbody" || n == "tfoot" || n == "thead" || n == "template" || n == "html" || n == "" {
+            return
+        }
+        scraper.builder.pop(mut b)
+    }
+}
+
+priv fn clear_to_row_context(mut b: scraper.builder.Builder) {
+    loop {
+        let n = scraper.builder.current_name(b)
+        if n == "tr" || n == "template" || n == "html" || n == "" {
+            return
+        }
+        scraper.builder.pop(mut b)
+    }
+}
+
+priv fn in_table(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    let tok = strip_lf(b, tok)
+    b.skip_lf = false
+    if tok.kind is .Text {
+        let cur = scraper.builder.current_name(b)
+        if cur == "table" || cur == "tbody" || cur == "tfoot" || cur == "thead" || cur == "tr" {
+            // Buffer table text in `InTableText` and decide once the run ends.
+            b.saved_mode = b.mode
+            b.mode = .InTableText
+            b.pending_table_text.push(tok.clone())
+            return done()
+        }
+        return foster_in_body(mut b, tok)
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag {
+        let name = tok.name.clone()
+        if name == "caption" {
+            clear_to_table_context(mut b)
+            scraper.builder.push_fmt_entry(mut b, .Marker)
+            scraper.builder.insert_element(mut b, "caption", tok.attrs)
+            b.mode = .InCaption
+            return done()
+        }
+        if name == "colgroup" {
+            clear_to_table_context(mut b)
+            scraper.builder.insert_element(mut b, "colgroup", tok.attrs)
+            b.mode = .InColumnGroup
+            return done()
+        }
+        if name == "col" {
+            clear_to_table_context(mut b)
+            scraper.builder.insert_element(mut b, "colgroup", [])
+            b.mode = .InColumnGroup
+            return reprocess(tok)
+        }
+        if scraper.consts.is_table_section(name) {
+            clear_to_table_context(mut b)
+            scraper.builder.insert_element(mut b, name, tok.attrs)
+            b.mode = .InTableBody
+            return done()
+        }
+        if name == "td" || name == "th" || name == "tr" {
+            clear_to_table_context(mut b)
+            scraper.builder.insert_element(mut b, "tbody", [])
+            b.mode = .InTableBody
+            return reprocess(tok)
+        }
+        if name == "table" {
+            if scraper.builder.in_table_scope(b, "table") {
+                scraper.builder.pop_until(mut b, "table")
+                scraper.builder.reset_mode(mut b)
+                return reprocess(tok)
+            }
+            return done()
+        }
+        if name == "style" || name == "script" || name == "template" {
+            return in_head(mut b, tok)
+        }
+        if name == "input" && is_hidden_input(tok) {
+            scraper.builder.insert_element(mut b, "input", tok.attrs)
+            scraper.builder.pop(mut b)
+            return done()
+        }
+        if name == "form" {
+            // the spec ignores a table-mode <form> when a template is open.
+            if scraper.builder.stack_index(b, "template") != scraper.tree.NIL {
+                return done()
+            }
+            if b.form != scraper.tree.NIL {
+                return done()
+            }
+            let id = scraper.builder.insert_element(mut b, "form", tok.attrs)
+            b.form = id
+            scraper.builder.pop(mut b)
+            return done()
+        }
+        return foster_in_body(mut b, tok)
+    }
+    if tok.kind is .EndTag {
+        let name = tok.name.clone()
+        if name == "table" {
+            if scraper.builder.in_table_scope(b, "table") {
+                scraper.builder.pop_until(mut b, "table")
+                scraper.builder.reset_mode(mut b)
+            }
+            return done()
+        }
+        if name == "body" || name == "caption" || name == "col" || name == "colgroup" || name == "html" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr" {
+            return done()
+        }
+        if name == "template" {
+            return in_head(mut b, tok)
+        }
+        return foster_in_body(mut b, tok)
+    }
+    if tok.kind is .Eof {
+        return in_body(mut b, tok)
+    }
+    done()
+}
+
+priv fn foster_in_body(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    b.foster = true
+    let r = in_body(mut b, tok)
+    b.foster = false
+    r
+}
+
+/// `InTableText`: buffer character tokens, then insert them all as text when
+/// they are whitespace-only, or foster-parent every run when any is not.
+priv fn in_table_text(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .Text {
+        b.pending_table_text.push(tok.clone())
+        return done()
+    }
+    // Any other token flushes the buffer, then is reprocessed in the saved mode.
+    let nonspace = false
+    for t in b.pending_table_text {
+        if !is_ws_text(b, t) {
+            nonspace = true
+        }
+    }
+    let buffered = std.mem.replace(mut b.pending_table_text, [])
+    if nonspace {
+        for t in buffered {
+            let _r = foster_in_body(mut b, t)
+        }
+    } else {
+        for t in buffered {
+            scraper.builder.insert_text(mut b, t.text)
+        }
+    }
+    b.mode = b.saved_mode
+    reprocess(tok)
+}
+
+priv fn in_caption(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .EndTag && tok.name == "caption" {
+        if scraper.builder.in_table_scope(b, "caption") {
+            scraper.builder.generate_implied(mut b, "")
+            scraper.builder.pop_until(mut b, "caption")
+            scraper.builder.clear_fmt_to_marker(mut b)
+            b.mode = .InTable
+        }
+        return done()
+    }
+    if tok.kind is .StartTag {
+        let n = tok.name.clone()
+        if n == "caption" || n == "col" || n == "colgroup" || n == "tbody" || n == "td" || n == "tfoot" || n == "th" || n == "thead" || n == "tr" {
+            return close_caption(mut b, tok)
+        }
+    }
+    if tok.kind is .EndTag && tok.name == "table" {
+        return close_caption(mut b, tok)
+    }
+    if tok.kind is .EndTag {
+        let n = tok.name.clone()
+        if n == "body" || n == "col" || n == "colgroup" || n == "html" || n == "tbody" || n == "td" || n == "tfoot" || n == "th" || n == "thead" || n == "tr" {
+            return done()
+        }
+    }
+    in_body(mut b, tok)
+}
+
+priv fn close_caption(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if scraper.builder.in_table_scope(b, "caption") {
+        scraper.builder.generate_implied(mut b, "")
+        scraper.builder.pop_until(mut b, "caption")
+        scraper.builder.clear_fmt_to_marker(mut b)
+        b.mode = .InTable
+        return reprocess(tok)
+    }
+    done()
+}
+
+priv fn in_column_group(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if is_ws_text(b, tok) {
+        scraper.builder.insert_text(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag && tok.name == "html" {
+        return in_body(mut b, tok)
+    }
+    if tok.kind is .StartTag && tok.name == "col" {
+        scraper.builder.insert_element(mut b, "col", tok.attrs)
+        scraper.builder.pop(mut b)
+        return done()
+    }
+    if tok.kind is .StartTag && tok.name == "template" {
+        return in_head(mut b, tok)
+    }
+    if tok.kind is .EndTag && tok.name == "colgroup" {
+        if scraper.builder.current_name(b) == "colgroup" {
+            scraper.builder.pop(mut b)
+            b.mode = .InTable
+        }
+        return done()
+    }
+    if tok.kind is .EndTag && tok.name == "col" {
+        return done()
+    }
+    if tok.kind is .EndTag && tok.name == "template" {
+        return in_head(mut b, tok)
+    }
+    if tok.kind is .Eof {
+        return in_body(mut b, tok)
+    }
+    if scraper.builder.current_name(b) == "colgroup" {
+        scraper.builder.pop(mut b)
+        b.mode = .InTable
+        return reprocess(tok)
+    }
+    done()
+}
+
+priv fn in_table_body(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .StartTag {
+        let n = tok.name.clone()
+        if n == "tr" {
+            clear_to_table_body_context(mut b)
+            scraper.builder.insert_element(mut b, "tr", tok.attrs)
+            b.mode = .InRow
+            return done()
+        }
+        if n == "td" || n == "th" {
+            clear_to_table_body_context(mut b)
+            scraper.builder.insert_element(mut b, "tr", [])
+            b.mode = .InRow
+            return reprocess(tok)
+        }
+        if n == "caption" || n == "col" || n == "colgroup" || n == "tbody" || n == "tfoot" || n == "thead" {
+            if section_in_scope(b) {
+                clear_to_table_body_context(mut b)
+                scraper.builder.pop(mut b)
+                b.mode = .InTable
+                return reprocess(tok)
+            }
+            return done()
+        }
+    }
+    if tok.kind is .EndTag {
+        let n = tok.name.clone()
+        if n == "tbody" || n == "tfoot" || n == "thead" {
+            if scraper.builder.in_table_scope(b, n) {
+                clear_to_table_body_context(mut b)
+                scraper.builder.pop(mut b)
+                b.mode = .InTable
+            }
+            return done()
+        }
+        if n == "table" {
+            if section_in_scope(b) {
+                clear_to_table_body_context(mut b)
+                scraper.builder.pop(mut b)
+                b.mode = .InTable
+                return reprocess(tok)
+            }
+            return done()
+        }
+        if n == "body" || n == "caption" || n == "col" || n == "colgroup" || n == "html" || n == "td" || n == "th" || n == "tr" {
+            return done()
+        }
+    }
+    in_table(mut b, tok)
+}
+
+/// True when one of `table`/`tbody`/`tfoot` is in table scope. The spec's
+/// InTableBody uses `table_outer = "table" "tbody" "tfoot"` (note: NOT `thead`)
+/// for both the section start tags and `</table>`.
+priv fn section_in_scope(b: scraper.builder.Builder) -> bool {
+    scraper.builder.in_table_scope(b, "table") || scraper.builder.in_table_scope(b, "tbody") || scraper.builder.in_table_scope(b, "tfoot")
+}
+
+priv fn in_row(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .StartTag {
+        let n = tok.name.clone()
+        if n == "td" || n == "th" {
+            clear_to_row_context(mut b)
+            scraper.builder.insert_element(mut b, n, tok.attrs)
+            b.mode = .InCell
+            scraper.builder.push_fmt_entry(mut b, .Marker)
+            return done()
+        }
+        if n == "caption" || n == "col" || n == "colgroup" || n == "tbody" || n == "tfoot" || n == "thead" || n == "tr" {
+            return close_row(mut b, tok)
+        }
+    }
+    if tok.kind is .EndTag {
+        let n = tok.name.clone()
+        if n == "tr" {
+            if scraper.builder.in_table_scope(b, "tr") {
+                clear_to_row_context(mut b)
+                scraper.builder.pop(mut b)
+                b.mode = .InTableBody
+            }
+            return done()
+        }
+        if n == "table" {
+            return close_row(mut b, tok)
+        }
+        if n == "tbody" || n == "tfoot" || n == "thead" {
+            if scraper.builder.in_table_scope(b, n) {
+                return close_row(mut b, tok)
+            }
+            return done()
+        }
+        if n == "body" || n == "caption" || n == "col" || n == "colgroup" || n == "html" || n == "td" || n == "th" {
+            return done()
+        }
+    }
+    in_table(mut b, tok)
+}
+
+priv fn close_row(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if scraper.builder.in_table_scope(b, "tr") {
+        clear_to_row_context(mut b)
+        scraper.builder.pop(mut b)
+        b.mode = .InTableBody
+        return reprocess(tok)
+    }
+    done()
+}
+
+priv fn in_cell(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .EndTag {
+        let n = tok.name.clone()
+        if n == "td" || n == "th" {
+            if scraper.builder.in_table_scope(b, n) {
+                scraper.builder.generate_implied(mut b, "")
+                scraper.builder.pop_until(mut b, n)
+                scraper.builder.clear_fmt_to_marker(mut b)
+                b.mode = .InRow
+            }
+            return done()
+        }
+        if n == "body" || n == "caption" || n == "col" || n == "colgroup" || n == "html" {
+            return done()
+        }
+        if n == "table" || n == "tbody" || n == "tfoot" || n == "thead" || n == "tr" {
+            if scraper.builder.in_table_scope(b, n) {
+                return close_cell(mut b, tok)
+            }
+            return done()
+        }
+    }
+    if tok.kind is .StartTag {
+        let n = tok.name.clone()
+        if n == "caption" || n == "col" || n == "colgroup" || n == "tbody" || n == "td" || n == "tfoot" || n == "th" || n == "thead" || n == "tr" {
+            if cell_in_scope(b) {
+                return close_cell(mut b, tok)
+            }
+            return done()
+        }
+    }
+    in_body(mut b, tok)
+}
+
+priv fn cell_in_scope(b: scraper.builder.Builder) -> bool {
+    scraper.builder.in_table_scope(b, "td") || scraper.builder.in_table_scope(b, "th")
+}
+
+priv fn close_cell(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if cell_in_scope(b) {
+        let n = if scraper.builder.in_table_scope(b, "td") { "td" } else { "th" }
+        scraper.builder.generate_implied(mut b, "")
+        scraper.builder.pop_until(mut b, n)
+        scraper.builder.clear_fmt_to_marker(mut b)
+        b.mode = .InRow
+        return reprocess(tok)
+    }
+    done()
+}
+
+priv fn in_select(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .Eof {
+        return in_body(mut b, tok)
+    }
+    if tok.kind is .Text {
+        scraper.builder.insert_text(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .Eof {
+        return in_body(mut b, tok)
+    }
+    if tok.kind is .StartTag {
+        let n = tok.name.clone()
+        if n == "html" {
+            return in_body(mut b, tok)
+        }
+        if n == "option" {
+            if scraper.builder.current_name(b) == "option" {
+                scraper.builder.pop(mut b)
+            }
+            scraper.builder.insert_element(mut b, "option", tok.attrs)
+            return done()
+        }
+        if n == "optgroup" {
+            if scraper.builder.current_name(b) == "option" {
+                scraper.builder.pop(mut b)
+            }
+            if scraper.builder.current_name(b) == "optgroup" {
+                scraper.builder.pop(mut b)
+            }
+            scraper.builder.insert_element(mut b, "optgroup", tok.attrs)
+            return done()
+        }
+        if n == "hr" {
+            if scraper.builder.current_name(b) == "option" {
+                scraper.builder.pop(mut b)
+            }
+            if scraper.builder.current_name(b) == "optgroup" {
+                scraper.builder.pop(mut b)
+            }
+            scraper.builder.insert_element(mut b, "hr", tok.attrs)
+            scraper.builder.pop(mut b)
+            return done()
+        }
+        if n == "select" {
+            if in_select_scope(b) {
+                scraper.builder.pop_until(mut b, "select")
+                scraper.builder.reset_mode(mut b)
+            }
+            return done()
+        }
+        if n == "input" || n == "keygen" || n == "textarea" {
+            if in_select_scope(b) {
+                scraper.builder.pop_until(mut b, "select")
+                scraper.builder.reset_mode(mut b)
+                return reprocess(tok)
+            }
+            return done()
+        }
+        if n == "script" || n == "template" {
+            return in_head(mut b, tok)
+        }
+        return done()
+    }
+    if tok.kind is .EndTag {
+        let n = tok.name.clone()
+        if n == "optgroup" {
+            if scraper.builder.current_name(b) == "option" && b.stack.len() > 1 {
+                let prev = b.stack[b.stack.len() - 2]
+                if b.doc.nodes[prev].name == "optgroup" {
+                    scraper.builder.pop(mut b)
+                }
+            }
+            if scraper.builder.current_name(b) == "optgroup" {
+                scraper.builder.pop(mut b)
+            }
+            return done()
+        }
+        if n == "option" {
+            if scraper.builder.current_name(b) == "option" {
+                scraper.builder.pop(mut b)
+            }
+            return done()
+        }
+        if n == "select" {
+            if in_select_scope(b) {
+                scraper.builder.pop_until(mut b, "select")
+                scraper.builder.reset_mode(mut b)
+            }
+            return done()
+        }
+        if n == "template" {
+            return in_head(mut b, tok)
+        }
+        return done()
+    }
+    done()
+}
+
+priv fn in_template(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    // The spec's InTemplate insertion mode.
+    if tok.kind is .Text || tok.kind is .Comment || tok.kind is .Null {
+        // Character/comment tokens are processed with the InBody rules without
+        // changing the mode (the spec runs the InBody step directly).
+        return in_body(mut b, tok)
+    }
+    if tok.kind is .StartTag {
+        let n = tok.name.clone()
+        if n == "base" || n == "basefont" || n == "bgsound" || n == "link" || n == "meta"
+            || n == "noframes" || n == "script" || n == "style" || n == "template" || n == "title" {
+            return in_head(mut b, tok)
+        }
+        if n == "caption" || n == "colgroup" || n == "tbody" || n == "tfoot" || n == "thead" {
+            set_template_mode(mut b, .InTable)
+            b.mode = .InTable
+            return reprocess(tok)
+        }
+        if n == "col" {
+            set_template_mode(mut b, .InColumnGroup)
+            b.mode = .InColumnGroup
+            return reprocess(tok)
+        }
+        if n == "tr" {
+            set_template_mode(mut b, .InTableBody)
+            b.mode = .InTableBody
+            return reprocess(tok)
+        }
+        if n == "td" || n == "th" {
+            set_template_mode(mut b, .InRow)
+            b.mode = .InRow
+            return reprocess(tok)
+        }
+        // Any other start tag: switch the template mode to InBody and reprocess.
+        set_template_mode(mut b, .InBody)
+        b.mode = .InBody
+        return reprocess(tok)
+    }
+    if tok.kind is .EndTag {
+        if tok.name == "template" {
+            return in_head(mut b, tok)
+        }
+        return done()
+    }
+    if tok.kind is .Eof {
+        // If no template is open, stop; otherwise close it and reset.
+        // the spec checks for any open template element,
+        // not a scope check: table cells are themselves scope boundaries.
+        if scraper.builder.stack_index(b, "template") == scraper.tree.NIL {
+            return done()
+        }
+        scraper.builder.generate_implied(mut b, "")
+        scraper.builder.pop_until(mut b, "template")
+        scraper.builder.clear_fmt_to_marker(mut b)
+        if b.template_modes.len() > 0 {
+            let _dropped = b.template_modes.pop() ?? .InTemplate
+        }
+        scraper.builder.reset_mode(mut b)
+        return reprocess(tok)
+    }
+    done()
+}
+
+/// Replaces the top of the template-mode stack.
+priv fn set_template_mode(mut b: scraper.builder.Builder, m: scraper.builder.Mode) {
+    if b.template_modes.len() > 0 {
+        let _dropped = b.template_modes.pop() ?? .InTemplate
+    }
+    b.template_modes.push(m)
+}
+
+priv fn in_select_scope(b: scraper.builder.Builder) -> bool {
+    scraper.builder.in_select_scope(b)
+}
+
+priv fn in_select_in_table(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .StartTag {
+        let n = tok.name.clone()
+        if n == "caption" || n == "table" || n == "tbody" || n == "tfoot" || n == "thead" || n == "tr" || n == "td" || n == "th" {
+            scraper.builder.pop_until(mut b, "select")
+            scraper.builder.reset_mode(mut b)
+            return reprocess(tok)
+        }
+    }
+    if tok.kind is .EndTag {
+        let n = tok.name.clone()
+        if n == "caption" || n == "table" || n == "tbody" || n == "tfoot" || n == "thead" || n == "tr" || n == "td" || n == "th" {
+            if scraper.builder.in_table_scope(b, n) {
+                scraper.builder.pop_until(mut b, "select")
+                scraper.builder.reset_mode(mut b)
+                return reprocess(tok)
+            }
+            return done()
+        }
+    }
+    in_select(mut b, tok)
+}
+
+priv fn after_body(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if is_ws_text(b, tok) {
+        return in_body(mut b, tok)
+    }
+    if tok.kind is .Comment {
+        let html = b.stack[0]
+        let id = scraper.tree.create(mut b.doc, .Comment, html)
+        scraper.tree.set_text(mut b.doc, id, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag && tok.name == "html" {
+        return in_body(mut b, tok)
+    }
+    if tok.kind is .EndTag && tok.name == "html" {
+        b.mode = .AfterAfterBody
+        return done()
+    }
+    b.mode = .InBody
+    reprocess(tok)
+}
+
+priv fn after_after_body(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .Comment {
+        let id = scraper.tree.create(mut b.doc, .Comment, b.doc.root)
+        scraper.tree.set_text(mut b.doc, id, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if is_ws_text(b, tok) || (tok.kind is .StartTag && tok.name == "html") {
+        return in_body(mut b, tok)
+    }
+    b.mode = .InBody
+    reprocess(tok)
+}
+
+priv fn in_frameset(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if is_ws_text(b, tok) {
+        scraper.builder.insert_text(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag {
+        let name = tok.name.clone()
+        if name == "html" {
+            return in_body(mut b, tok)
+        }
+        if name == "frameset" {
+            let _id = scraper.builder.insert_element(mut b, "frameset", tok.attrs)
+            return done()
+        }
+        if name == "frame" {
+            let _id = scraper.builder.insert_element(mut b, "frame", tok.attrs)
+            scraper.builder.pop(mut b)
+            return done()
+        }
+        if name == "noframes" {
+            return in_head(mut b, tok)
+        }
+        return done()
+    }
+    if tok.kind is .EndTag {
+        if tok.name == "frameset" {
+            if b.stack.len() == 1 {
+                return done()
+            }
+            scraper.builder.pop(mut b)
+            if !b.fragment && scraper.builder.current_name(b) != "frameset" {
+                b.mode = .AfterFrameset
+            }
+            return done()
+        }
+        return done()
+    }
+    if tok.kind is .Eof {
+        return done()
+    }
+    done()
+}
+
+priv fn after_frameset(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if is_ws_text(b, tok) {
+        scraper.builder.insert_text(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Comment {
+        scraper.builder.insert_comment(mut b, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if tok.kind is .StartTag {
+        if tok.name == "html" {
+            return in_body(mut b, tok)
+        }
+        if tok.name == "noframes" {
+            return in_head(mut b, tok)
+        }
+        return done()
+    }
+    if tok.kind is .EndTag {
+        if tok.name == "html" {
+            b.mode = .AfterAfterFrameset
+            return done()
+        }
+        return done()
+    }
+    if tok.kind is .Eof {
+        return done()
+    }
+    done()
+}
+
+priv fn after_after_frameset(mut b: scraper.builder.Builder, tok: scraper.tokenizer.Token) -> (bool, scraper.tokenizer.Token) {
+    if tok.kind is .Comment {
+        let id = scraper.tree.create(mut b.doc, .Comment, b.doc.root)
+        scraper.tree.set_text(mut b.doc, id, tok.text)
+        return done()
+    }
+    if tok.kind is .Doctype {
+        return done()
+    }
+    if is_ws_text(b, tok) || (tok.kind is .StartTag && tok.name == "html") {
+        return in_body(mut b, tok)
+    }
+    if tok.kind is .StartTag && tok.name == "noframes" {
+        return in_head(mut b, tok)
+    }
+    if tok.kind is .Eof {
+        return done()
+    }
+    done()
+}
+
+test "document skeleton is created" {
+    let d = document("<p>hi")
+    let names = collect_names(d, d.root)
+    assert names.len() >= 4
+    assert names[0] == "html"
+    assert names[1] == "head"
+    assert names[2] == "body"
+    let body = find_named(d, d.root, "body")
+    assert body != scraper.tree.NIL
+    assert scraper.tree.text_content(d, body) == "hi"
+}
+
+priv fn collect_names(d: scraper.tree.Doc, node: u64) -> Vec<str> {
+    let out = []
+    let c = d.nodes[node].first
+    while c != scraper.tree.NIL {
+        if d.nodes[c].kind is .Element {
+            out.push(d.nodes[c].name.clone())
+        }
+        for n in collect_names(d, c) {
+            out.push(n.clone())
+        }
+        c = d.nodes[c].next
+    }
+    out
+}
+
+priv fn find_named(d: scraper.tree.Doc, node: u64, name: str) -> u64 {
+    let c = d.nodes[node].first
+    while c != scraper.tree.NIL {
+        if d.nodes[c].kind is .Element && d.nodes[c].name == name {
+            return c
+        }
+        let deeper = find_named(d, c, name)
+        if deeper != scraper.tree.NIL {
+            return deeper
+        }
+        c = d.nodes[c].next
+    }
+    scraper.tree.NIL
+}
+
+/// Renders the `<body>` of `source` (or empty when there is none) for the
+/// byte-exact parse assertions below.
+priv fn body_html(source: str) -> str {
+    let h = scraper.html.parse_document(source)
+    let body = scraper.html.find(h, "body")
+    if body == scraper.tree.NIL {
+        return ""
+    }
+    scraper.html.element_html(h, body)
+}
+
+/// Renders the whole document, for prologue (NUL/comment) assertions.
+priv fn doc_html(source: str) -> str {
+    scraper.html.html(scraper.html.parse_document(source))
+}
+
+test "NEW-1: a stripped leading newline does not reconstruct formatting" {
+    // A `<pre>`/`<listing>` whose first text token is a lone newline: stripping
+    // it must leave nothing to insert, so `<b>`/`<i>`/`<a>` are not reopened.
+    assert body_html("<p><b><pre>\n") == "<body><p><b></b></p><pre></pre></body>"
+    assert body_html("<p><i><pre>\n") == "<body><p><i></i></p><pre></pre></body>"
+    assert body_html("<p><b><listing>\n") == "<body><p><b></b></p><listing></listing></body>"
+    assert body_html("<p><a href=x><pre>\n") == "<body><p><a href=\"x\"></a></p><pre></pre></body>"
+    assert body_html("<p><b><pre>\r\n") == "<body><p><b></b></p><pre></pre></body>"
+    // With content after the newline the element is normally filled (and the
+    // formatting element is reconstructed before the text).
+    assert body_html("<p><b><pre>\nx</pre>") == "<body><p><b></b></p><pre><b>x</b></pre></body>"
+    // Two newlines: only the first is stripped, the second is real text (so the
+    // formatting element is reconstructed around it).
+    assert body_html("<p><b><pre>\n\n") == "<body><p><b></b></p><pre><b>\n</b></pre></body>"
+}
+
+test "NEW-2: a leading NUL builds the body and does not swallow a comment" {
+    // A NUL token is not whitespace: it forces the full html/head/body skeleton
+    // and the following comment lands in the body (not lost, not in head).
+    assert doc_html("\u{0000}<!--c-->") == "<html><head></head><body><!--c--></body></html>"
+    assert doc_html(" \u{0000}<!--c-->") == "<html><head></head><body><!--c--></body></html>"
+    assert doc_html("\u{0000} <!--c-->") == "<html><head></head><body> <!--c--></body></html>"
+    assert doc_html("\u{0000}\u{0000}<!--c-->") == "<html><head></head><body><!--c--></body></html>"
+    assert doc_html("<head>\u{0000}<!--c--></head>") == "<html><head></head><body><!--c--></body></html>"
+    // A comment with no preceding NUL is a document-root child (rendered before
+    // <html>), while the NUL forces it into the body. Prove the NUL moved it.
+    assert doc_html("<!--c-->") == "<!--c--><html><head></head><body></body></html>"
+}
+
+test "a leading NUL forces quirks mode" {
+    // Quirks mode keeps <table> from closing an open <p>.
+    assert body_html("\u{0000}<p><table><td>x") == "<body><p><table><tbody><tr><td>x</td></tr></tbody></table></p></body>"
+}
+
+test "template insertion modes build the body and table content" {
+    // A template holds table-mode children (InTemplate switches mode per tag).
+    assert doc_html("<template>") == "<html><head><template></template></head><body></body></html>"
+    assert doc_html("<template><td>") == "<html><head><template><td></td></template></head><body></body></html>"
+    assert doc_html("<template><tr>") == "<html><head><template><tr></tr></template></head><body></body></html>"
+    assert doc_html("<template><caption>") == "<html><head><template><caption></caption></template></head><body></body></html>"
+    assert doc_html("<template><colgroup>") == "<html><head><template><colgroup></colgroup></template></head><body></body></html>"
+    assert doc_html("<template><td>x</td></template>after") == "<html><head><template><td>x</td></template></head><body>after</body></html>"
+    // Inside a table a template keeps its table children.
+    assert body_html("<table><template><td>x") == "<body><table><template><td>x</td></template></table></body>"
+    // A template in the body keeps its contents in place.
+    assert body_html("<div><template><p>x") == "<body><div><template><p>x</p></template></div></body>"
+}
+
+test "table scope includes template (end tags bound at the template)" {
+    // A `</table>` inside a template body does not escape the template.
+    assert doc_html("<table><template><tbody></table>x") == "<html><head></head><body><table><template><tbody></tbody>x</template></table></body></html>"
+    assert doc_html("<table><template><td></table>y") == "<html><head></head><body><table><template><td>y</td></template></table></body></html>"
+    assert doc_html("<table><template><caption></table>") == "<html><head></head><body><table><template><caption></caption></template></table></body></html>"
+    assert doc_html("<table><template><colgroup></table>") == "<html><head></head><body><table><template><colgroup></colgroup></template></table></body></html>"
+}
+
+test "InTableBody section tags use table/tbody/tfoot scope (not thead)" {
+    // Inside a template without a table body, `<colgroup>`/`<caption>`/`<col>`
+    // after a lonely `<thead>` are dropped (the spec's table-outer set excludes
+    // thead), so no colgroup/caption is created.
+    assert doc_html("<template><thead><colgroup>") == "<html><head><template><thead></thead></template></head><body></body></html>"
+    assert doc_html("<template><thead><caption>") == "<html><head><template><thead></thead></template></head><body></body></html>"
+    assert doc_html("<template><thead><tbody>") == "<html><head><template><thead></thead></template></head><body></body></html>"
+    assert doc_html("<template><thead><col>") == "<html><head><template><thead></thead></template></head><body></body></html>"
+}
+
+test "frameset insertion modes" {
+    assert doc_html("<frameset cols=2><frame src=a><frame src=b>") == "<html><head></head><frameset cols=\"2\"><frame src=\"a\"><frame src=\"b\"></frameset></html>"
+    // Text in frameset mode is dropped.
+    assert doc_html("<frameset>x") == "<html><head></head><frameset></frameset></html>"
+    assert doc_html("<frameset><frameset>") == "<html><head></head><frameset><frameset></frameset></frameset></html>"
+    // After `</frameset>` a stray <p> is ignored.
+    assert doc_html("<frameset></frameset><p>y") == "<html><head></head><frameset></frameset></html>"
+    // A body-level frameset replaces the body.
+    assert doc_html("<head></head><frameset><frame></frameset>") == "<html><head></head><frameset><frame></frameset></html>"
+    // Trailing whitespace and comments after the frameset survive.
+    assert doc_html("<frameset></frameset>  <!--c-->") == "<html><head></head><frameset></frameset>  <!--c--></html>"
+}

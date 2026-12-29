@@ -1,0 +1,86 @@
+namespace scraper.textcase
+
+/// ASCII letters `a-z`, `A-Z`.
+pub fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+pub fn is_alnum(c: u8) -> bool {
+    is_alpha(c) || is_digit(c)
+}
+
+pub fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+pub fn is_upper(c: u8) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+pub fn is_lower(c: u8) -> bool {
+    c >= 'a' && c <= 'z'
+}
+
+pub fn lower_byte(c: u8) -> u8 {
+    if is_upper(c) { c + 32 } else { c }
+}
+
+pub fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0c'
+}
+
+/// Lowercases the ASCII letters of `s`, leaving everything else (including
+/// UTF-8 continuation bytes) alone.
+pub fn lower(s: str) -> str {
+    let any = false
+    for i in 0..s.len() {
+        if is_upper(s.byte(i)) {
+            any = true
+        }
+    }
+    if !any {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(lower_byte(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Case-insensitive ASCII comparison.
+pub fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+test "classify" {
+    assert is_alpha('a') && is_alpha('Z')
+    assert !is_alpha('1')
+    assert is_digit('7') && !is_digit('x')
+    assert is_alnum('g') && is_alnum('9') && !is_alnum('-')
+    assert is_ws(' ') && is_ws('\t') && is_ws('\n') && is_ws('\r') && is_ws('\x0c')
+    assert !is_ws('x')
+}
+
+test "lowering" {
+    assert lower("DIV") == "div"
+    assert lower("div") == "div"
+    assert lower("DiV Class") == "div class"
+    assert lower("") == ""
+    assert lower("тег") == "тег"
+    assert eq_ci("DiV", "div")
+    assert !eq_ci("div", "span")
+    assert !eq_ci("div", "divx")
+}

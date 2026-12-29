@@ -1,0 +1,98 @@
+namespace scraper
+
+/// `scraper [options] SELECTOR [FILE ...]`: match CSS selectors against HTML.
+///
+/// Exit status follows the reference utility: `0` on success, `1` when nothing
+/// matched, and `2` for a usage or selector error (the reference aborts with a
+/// panic and `>1`, which callers can only distinguish as "an error").
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    let opts = (scraper.cli.parse(move args) catch {
+        scraper.cli.UsageError { message } => {
+            std.sys.Stdio.eprintln("scraper: $message")
+            return 2
+        }
+    })
+    if opts.help {
+        let _written = scraper.app.write_stdout(scraper.cli.USAGE) ?? false
+        return 0
+    }
+    if opts.man_page is .Some(path) {
+        let ok = scraper.app.install_man_page(path) ?? false
+        return if ok { 0 } else { 1 }
+    }
+    let outcome = scraper.app.run(opts) ?? .Usage
+    match outcome {
+        .Matched => 0
+        .NoMatch => 1
+        .Usage => 2
+    }
+}
+
+test "main reports a bad flag" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.MemFs() } {
+            std.sys.Env.Test.push_arg("-Z")
+            let code = main()
+            assert code == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Unrecognized option")
+        }
+    }
+}
+
+test "main prints help" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.MemFs() } {
+            std.sys.Env.Test.push_arg("-h")
+            let code = main()
+            assert code == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.starts_with("Usage: scraper")
+        }
+    }
+}
+
+test "main queries stdin" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.MemFs() } {
+            std.sys.Env.Test.push_arg("-t")
+            std.sys.Env.Test.push_arg("li")
+            std.sys.Stdio.Capture.feed_text("<ul><li>a</li><li>b</li></ul>")
+            let code = main()
+            assert code == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "a\nb\n"
+        }
+    }
+}
+
+test "main exits 1 when nothing matches" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.MemFs() } {
+            std.sys.Env.Test.push_arg("-t")
+            std.sys.Env.Test.push_arg("nope")
+            std.sys.Stdio.Capture.feed_text("<p>x</p>")
+            let code = main()
+            assert code == 1
+        }
+    }
+}
+
+test "main exits 2 on a bad selector" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.MemFs() } {
+            std.sys.Env.Test.push_arg("-t")
+            std.sys.Env.Test.push_arg("<<>>")
+            std.sys.Stdio.Capture.feed_text("<p>x</p>")
+            let code = main()
+            assert code == 2
+        }
+    }
+}
+
+test "main exits 2 with no selector" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.MemFs() } {
+            let code = main()
+            assert code == 2
+        }
+    }
+}

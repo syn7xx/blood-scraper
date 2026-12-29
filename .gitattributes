@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# Golden fixtures carry exact bytes (CR, BOM, NUL); never normalize them.
+tests/cases/*.html -text
+tests/golden/*.expected -text

@@ -1,0 +1,4 @@
+{
+  "allow": ["shadowed_param", "unwired_export"],
+  "lexicon": false
+}

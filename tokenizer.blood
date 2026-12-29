@@ -1,0 +1,1075 @@
+namespace scraper.tokenizer
+
+/// What kind of token the tokenizer produced.
+@derive(Copy, Eq)
+pub enum Kind {
+    StartTag
+    EndTag
+    Text
+    Comment
+    Doctype
+    /// A U+0000 character in the Data state: the spec's null-character token.
+    /// Distinct from an empty `Text` token because the tree constructor treats
+    /// it differently (it is not ignorable whitespace in the prologue modes).
+    Null
+    Eof
+}
+
+/// The raw-text flavour a start tag switches the tokenizer into.
+/// `None` is ordinary markup.
+@derive(Copy, Eq)
+pub enum RawMode {
+    None
+    /// `<title>`, `<textarea>`: entities decode, tags do not.
+    Rcdata
+    /// `<script>`, `<style>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`.
+    RawText
+    /// `<plaintext>`: everything to EOF is text.
+    PlainText
+}
+
+/// One token. Fields not used by a `kind` stay empty.
+pub struct Token {
+    pub kind: Kind
+    pub name: str
+    pub attrs: Vec<scraper.tree.Attr>
+    pub text: str
+    pub public_id: str
+    pub system_id: str
+    pub self_closing: bool
+}
+
+/// The tokenizer walks `src` by byte offsets; every boundary it cuts at is an
+/// ASCII delimiter, so slicing never splits a UTF-8 sequence.
+pub struct Tokenizer {
+    pub src: str
+    pub pos: u64
+    pub queue: Vec<Token>
+    pub qpos: u64
+    pub done: bool
+    pub raw: RawMode
+    pub raw_tag: str
+    /// Whether `<![CDATA[` opens a real CDATA section: true only when the
+    /// tree builder's current node is in a foreign namespace. The builder
+    /// refreshes this before each `next`.
+    pub cdata_ok: bool
+}
+
+/// WHATWG input-stream preprocessing: discard a leading BOM and normalize
+/// `\r\n` and lone `\r` to `\n`, once, before any tokenizing. Bytes outside
+/// ASCII are copied unchanged (the input is already valid UTF-8).
+priv fn preprocess(src: str) -> str {
+    let start: u64 = 0
+    if src.len() >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
+        start = 3
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i = start
+    while i < src.len() {
+        let c = src.byte(i)
+        if c == '\r' {
+            out.push_byte('\n')
+            if i + 1 < src.len() && src.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn new(move src: str) -> Tokenizer {
+    Tokenizer {
+        src: preprocess(src)
+        pos: 0
+        queue: []
+        qpos: 0
+        done: false
+        raw: .None
+        raw_tag: ""
+        cdata_ok: false
+    }
+}
+
+/// Replaces every U+0000 byte with U+FFFD (the REPLACEMENT CHARACTER), the way
+/// the HTML spec does in RCDATA, raw text, plaintext, attributes and comments.
+pub fn replace_nul_fffd(s: str) -> str {
+    let has = false
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            has = true
+        }
+    }
+    if !has {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            out.push_byte(0xEF)
+            out.push_byte(0xBF)
+            out.push_byte(0xBD)
+        } else {
+            out.push_byte(s.byte(i))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Drops every U+0000 byte. This is the Data-state rule: a NUL character
+/// token is discarded everywhere except foreign content (see the tree
+/// builder, which substitutes U+FFFD instead).
+pub fn strip_nul(s: str) -> str {
+    let has = false
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            has = true
+        }
+    }
+    if !has {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        if s.byte(i) != 0 {
+            out.push_byte(s.byte(i))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Asks the tokenizer to treat everything up to `</tag` as text.
+pub fn enter_raw(mut t: Tokenizer, tag: str, mode: RawMode) {
+    t.raw = mode
+    t.raw_tag = tag.clone()
+}
+
+fn bare(kind: Kind) -> Token {
+    Token { kind: kind, name: "", attrs: [], text: "", public_id: "", system_id: "", self_closing: false }
+}
+
+pub fn eof_token() -> Token { bare(.Eof) }
+
+priv fn empty_attr() -> scraper.tree.Attr {
+    scraper.tree.Attr { name: "", value: "" }
+}
+
+/// Index of `ch` in `s` at or after `from`, or `NIL`.
+priv fn find_byte(s: str, from: u64, ch: u8) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return i
+        }
+        i += 1
+    }
+    scraper.tree.NIL
+}
+
+/// Case-insensitive search for `needle` (ASCII) at or after `from`.
+priv fn find_ci(s: str, from: u64, needle: str) -> u64 {
+    let n = needle.len()
+    if n == 0 || s.len() < n {
+        return scraper.tree.NIL
+    }
+    let i = from
+    while i + n <= s.len() {
+        if scraper.textcase.eq_ci(s[i..i + n], needle) {
+            return i
+        }
+        i += 1
+    }
+    scraper.tree.NIL
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if !scraper.textcase.is_ws(s.byte(i)) {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+/// Reads the tag name at `from`; returns the end offset.
+priv fn tag_name_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if scraper.textcase.is_ws(c) || c == '/' || c == '>' {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn push_token(mut t: Tokenizer, move tok: Token) {
+    t.queue.push(tok)
+}
+
+/// Emits every token the tokenizer can produce at `pos`, stopping after a
+/// token that changes state (nothing else needs that today).
+priv fn fill(mut t: Tokenizer) {
+    if t.qpos < t.queue.len() || t.done {
+        return
+    }
+    t.queue.clear()
+    t.qpos = 0
+    if t.pos >= t.src.len() {
+        t.done = true
+        push_token(mut t, eof_token())
+        return
+    }
+    match t.raw {
+        .PlainText => {
+            let rest = t.src[t.pos..].clone()
+            t.pos = t.src.len()
+            let tok = bare(.Text)
+            push_token(mut t, Token { text: replace_nul_fffd(rest), ..tok })
+        }
+        .RawText => scan_raw(mut t, false)
+        .Rcdata => scan_raw(mut t, true)
+        .None => scan_data(mut t)
+    }
+}
+
+/// Scans raw text until `</tag` (case-insensitive) or EOF.
+priv fn scan_raw(mut t: Tokenizer, decode: bool) {
+    let start = t.pos
+    let end = find_raw_end(t.src, start, t.raw_tag)
+    let chunk = if end == scraper.tree.NIL { t.src[start..].clone() } else { t.src[start..end].clone() }
+    let decoded = if decode { html.decode_entities_in(chunk, .Data) } else { chunk }
+    let text = replace_nul_fffd(decoded)
+    if text.len() > 0 {
+        let tok = bare(.Text)
+        push_token(mut t, Token { text: text, ..tok })
+    }
+    if end == scraper.tree.NIL {
+        t.pos = t.src.len()
+        t.raw = .None
+        t.raw_tag = ""
+        return
+    }
+    t.pos = end
+    t.raw = .None
+    t.raw_tag = ""
+    // The closing tag itself is tokenized next as an end tag.
+}
+
+/// Finds `</tag` (with boundary) at or after `from`.
+priv fn find_raw_end(s: str, from: u64, name: str) -> u64 {
+    let i = from
+    while i + 2 + name.len() <= s.len() {
+        if s.byte(i) == '<' && s.byte(i + 1) == '/' {
+            let end = i + 2 + name.len()
+            if eq_ci_at(s, i + 2, name) {
+                if end == s.len() {
+                    return i
+                }
+                let c = s.byte(end)
+                if scraper.textcase.is_ws(c) || c == '/' || c == '>' {
+                    return i
+                }
+            }
+        }
+        i += 1
+    }
+    scraper.tree.NIL
+}
+
+/// Case-insensitive ASCII compare of `needle` against `s` at byte `at`,
+/// without slicing (so it never lands mid UTF-8 sequence).
+priv fn eq_ci_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    let k = 0
+    while k < needle.len() {
+        if scraper.textcase.lower_byte(s.byte(at + k)) != scraper.textcase.lower_byte(needle.byte(k)) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+/// Emits a Data-state chunk as a run of `Text` tokens interleaved with `Null`
+/// tokens at every U+0000, matching the spec's per-character null emit
+/// (a NUL stays meaningful to the tree constructor, unlike empty text).
+priv fn emit_data_text(mut t: Tokenizer, chunk: str) {
+    let seg_start = 0
+    let i = 0
+    while i < chunk.len() {
+        if chunk.byte(i) == 0 {
+            if i > seg_start {
+                let tok = bare(.Text)
+                push_token(mut t, Token { text: html.decode_entities_in(chunk[seg_start..i].clone(), .Data), ..tok })
+            }
+            push_token(mut t, bare(.Null))
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < chunk.len() {
+        let tok = bare(.Text)
+        push_token(mut t, Token { text: html.decode_entities_in(chunk[seg_start..].clone(), .Data), ..tok })
+    }
+}
+
+priv fn scan_data(mut t: Tokenizer) {
+    let lt = find_byte(t.src, t.pos, '<')
+    if lt == scraper.tree.NIL {
+        let chunk = t.src[t.pos..].clone()
+        t.pos = t.src.len()
+        if chunk.len() > 0 {
+            emit_data_text(mut t, chunk)
+        }
+        return
+    }
+    if lt > t.pos {
+        let chunk = t.src[t.pos..lt].clone()
+        t.pos = lt
+        emit_data_text(mut t, chunk)
+        return
+    }
+    // t.pos is at '<'
+    let n1 = byte_at(t.src, lt + 1)
+    if n1 == '!' {
+        if starts_ci(t.src, lt + 2, "--") {
+            scan_comment(mut t, lt)
+        } else if starts_ci(t.src, lt + 2, "doctype") {
+            scan_doctype(mut t, lt)
+        } else if t.cdata_ok && starts_exact(t.src, lt + 2, "[CDATA[") {
+            scan_cdata(mut t, lt + 9)
+        } else {
+            scan_bogus_comment(mut t, lt + 2)
+        }
+        return
+    }
+    if n1 == '/' {
+        let n2 = byte_at(t.src, lt + 2)
+        if lt + 2 >= t.src.len() {
+            // `</` at EOF emits `<` and `/` as text.
+            let tok = bare(.Text)
+            push_token(mut t, Token { text: "</", ..tok })
+            t.pos = t.src.len()
+        } else if scraper.textcase.is_alpha(n2) {
+            scan_end_tag(mut t, lt)
+        } else if n2 == '>' {
+            // `</>` is a parse error and produces nothing.
+            t.pos = lt + 3
+        } else {
+            scan_bogus_comment(mut t, lt + 2)
+        }
+        return
+    }
+    if n1 == '?' {
+        // `<?` becomes a bogus comment that keeps the `?`.
+        scan_bogus_comment(mut t, lt + 1)
+        return
+    }
+    if scraper.textcase.is_alpha(n1) {
+        scan_start_tag(mut t, lt)
+        return
+    }
+    // A lone '<' is text.
+    let tok = bare(.Text)
+    push_token(mut t, Token { text: "<", ..tok })
+    t.pos = lt + 1
+}
+
+/// Byte at `i`, or 0 past the end.
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i >= s.len() {
+        return 0
+    }
+    s.byte(i)
+}
+
+/// True when `s` holds `needle` (case-insensitive) at `at`.
+priv fn starts_ci(s: str, at: u64, needle: str) -> bool {
+    eq_ci_at(s, at, needle)
+}
+
+/// True when `s` holds `needle` exactly at `at`.
+priv fn starts_exact(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    let k = 0
+    while k < needle.len() {
+        if s.byte(at + k) != needle.byte(k) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+/// Scans a CDATA section whose content starts at `start` (just past `<![CDATA[`).
+/// Emits the inner content as one raw Text token; a NUL byte becomes U+FFFD.
+priv fn scan_cdata(mut t: Tokenizer, start: u64) {
+    let close = find_triple(t.src, start, "]]>")
+    let body_end = if close == scraper.tree.NIL { t.src.len() } else { close }
+    let raw = t.src[start..body_end].clone()
+    t.pos = if close == scraper.tree.NIL { t.src.len() } else { close + 3 }
+    let tok = bare(.Text)
+    push_token(mut t, Token { text: replace_nul_fffd(raw), ..tok })
+}
+
+/// Finds the three-byte ASCII sequence `needle` at or after `from`.
+priv fn find_triple(s: str, from: u64, needle: str) -> u64 {
+    let i = from
+    while i + needle.len() <= s.len() {
+        if s.byte(i) == needle.byte(0) && s.byte(i + 1) == needle.byte(1) && s.byte(i + 2) == needle.byte(2) {
+            return i
+        }
+        i += 1
+    }
+    scraper.tree.NIL
+}
+
+priv fn scan_comment(mut t: Tokenizer, lt: u64) {
+    // `<!--` at `lt`; the comment data starts at `lt + 4` in CommentStart.
+    // A faithful implementation of the HTML comment states: pending `-`/`--`/`--!`
+    // at EOF are dropped, and whichever of `-->` / `--!>` occurs first wins.
+    let out = std.bytes.Bytes.new()
+    let p = lt + 4
+    let end = t.src.len()
+    let running = true
+    // 0 CommentStart, 1 CommentStartDash, 2 Comment, 3 CommentEndDash,
+    // 4 CommentEnd, 5 CommentEndBang, 6 CommentLessThanSign,
+    // 7 CommentLessThanSignBang, 8 CommentLessThanSignBangDash,
+    // 9 CommentLessThanSignBangDashDash.
+    let st: u8 = 0
+    while running {
+        if p >= t.src.len() {
+            // EOF emits the accumulated data; any pending dashes are dropped.
+            end = t.src.len()
+            running = false
+        } else {
+            let c = t.src.byte(p)
+            match st {
+                0 => {
+                    // CommentStart
+                    if c == '-' {
+                        p += 1
+                        st = 1
+                    } else if c == 0 {
+                        push_fffd(mut out)
+                        p += 1
+                        st = 2
+                    } else if c == '>' {
+                        p += 1
+                        end = p
+                        running = false
+                    } else {
+                        out.push_byte(c)
+                        p += 1
+                        st = 2
+                    }
+                }
+                1 => {
+                    // CommentStartDash
+                    if c == '-' {
+                        p += 1
+                        st = 4
+                    } else if c == 0 {
+                        out.push_byte('-')
+                        push_fffd(mut out)
+                        p += 1
+                        st = 2
+                    } else if c == '>' {
+                        p += 1
+                        end = p
+                        running = false
+                    } else {
+                        out.push_byte('-')
+                        out.push_byte(c)
+                        p += 1
+                        st = 2
+                    }
+                }
+                2 => {
+                    // Comment
+                    if c == '<' {
+                        out.push_byte('<')
+                        p += 1
+                        st = 6
+                    } else if c == '-' {
+                        p += 1
+                        st = 3
+                    } else if c == 0 {
+                        push_fffd(mut out)
+                        p += 1
+                    } else {
+                        out.push_byte(c)
+                        p += 1
+                    }
+                }
+                3 => {
+                    // CommentEndDash
+                    if c == '-' {
+                        p += 1
+                        st = 4
+                    } else if c == 0 {
+                        out.push_byte('-')
+                        push_fffd(mut out)
+                        p += 1
+                        st = 2
+                    } else {
+                        out.push_byte('-')
+                        out.push_byte(c)
+                        p += 1
+                        st = 2
+                    }
+                }
+                4 => {
+                    // CommentEnd
+                    if c == '>' {
+                        p += 1
+                        end = p
+                        running = false
+                    } else if c == '!' {
+                        p += 1
+                        st = 5
+                    } else if c == '-' {
+                        out.push_byte('-')
+                        p += 1
+                    } else {
+                        out.push_byte('-')
+                        out.push_byte('-')
+                        st = 2
+                    }
+                }
+                5 => {
+                    // CommentEndBang
+                    if c == '-' {
+                        out.push_byte('-')
+                        out.push_byte('-')
+                        out.push_byte('!')
+                        p += 1
+                        st = 3
+                    } else if c == '>' {
+                        p += 1
+                        end = p
+                        running = false
+                    } else if c == 0 {
+                        out.push_byte('-')
+                        out.push_byte('-')
+                        out.push_byte('!')
+                        push_fffd(mut out)
+                        p += 1
+                        st = 2
+                    } else {
+                        out.push_byte('-')
+                        out.push_byte('-')
+                        out.push_byte('!')
+                        out.push_byte(c)
+                        p += 1
+                        st = 2
+                    }
+                }
+                6 => {
+                    // CommentLessThanSign
+                    if c == '!' {
+                        out.push_byte('!')
+                        p += 1
+                        st = 7
+                    } else if c == '<' {
+                        out.push_byte('<')
+                        p += 1
+                    } else {
+                        st = 2
+                    }
+                }
+                7 => {
+                    // CommentLessThanSignBang
+                    if c == '-' {
+                        p += 1
+                        st = 8
+                    } else {
+                        st = 2
+                    }
+                }
+                8 => {
+                    // CommentLessThanSignBangDash
+                    if c == '-' {
+                        p += 1
+                        st = 9
+                    } else {
+                        st = 3
+                    }
+                }
+                9 => {
+                    // CommentLessThanSignBangDashDash
+                    st = 4
+                }
+                _ => {
+                    running = false
+                }
+            }
+        }
+    }
+    let tok = bare(.Comment)
+    push_token(mut t, Token { text: std.text.from_utf8_lossy(out.view_of()), ..tok })
+    t.pos = end
+}
+
+/// Pushes the UTF-8 bytes of U+FFFD into a comment buffer.
+priv fn push_fffd(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEF)
+    out.push_byte(0xBF)
+    out.push_byte(0xBD)
+}
+
+/// Emits a bogus comment whose text starts at `start`.
+priv fn scan_bogus_comment(mut t: Tokenizer, start: u64) {
+    let close = find_byte(t.src, start, '>')
+    if close == scraper.tree.NIL {
+        let tok = bare(.Comment)
+        push_token(mut t, Token { text: replace_nul_fffd(t.src[start..].clone()), ..tok })
+        t.pos = t.src.len()
+        return
+    }
+    let tok = bare(.Comment)
+    push_token(mut t, Token { text: replace_nul_fffd(t.src[start..close].clone()), ..tok })
+    t.pos = close + 1
+}
+
+priv fn scan_doctype(mut t: Tokenizer, lt: u64) {
+    let tok = bare(.Doctype)
+    // `<!doctype` at lt; the name starts after whitespace.
+    let i = lt + 9
+    i = skip_ws(t.src, i)
+    let name_end = tag_name_end(t.src, i)
+    let name = scraper.textcase.lower(t.src[i..name_end].clone())
+    i = skip_ws(t.src, name_end)
+    let public_id = ""
+    let system_id = ""
+    if i + 6 <= t.src.len() && scraper.textcase.eq_ci(t.src[i..i + 6], "public") {
+        i = skip_ws(t.src, i + 6)
+        let (pid, next) = read_quoted(t.src, i)
+        public_id = pid
+        i = skip_ws(t.src, next)
+        let (sid, after) = read_quoted(t.src, i)
+        system_id = sid
+        i = after
+    } else if i + 6 <= t.src.len() && scraper.textcase.eq_ci(t.src[i..i + 6], "system") {
+        i = skip_ws(t.src, i + 6)
+        let (sid, next) = read_quoted(t.src, i)
+        system_id = sid
+        i = next
+    }
+    let close = find_byte(t.src, i, '>')
+    if close == scraper.tree.NIL {
+        t.pos = t.src.len()
+    } else {
+        t.pos = close + 1
+    }
+    push_token(mut t, Token { name: name, public_id: public_id, system_id: system_id, ..tok })
+}
+
+/// Reads a quoted string at `i`; returns (value, offset after the quote).
+priv fn read_quoted(s: str, i: u64) -> (str, u64) {
+    if i >= s.len() {
+        return ("", s.len())
+    }
+    let q = s.byte(i)
+    if q != '"' && q != '\'' {
+        return ("", i)
+    }
+    let close = find_byte(s, i + 1, q)
+    if close == scraper.tree.NIL {
+        return (s[i + 1..].clone(), s.len())
+    }
+    (s[i + 1..close].clone(), close + 1)
+}
+
+priv fn scan_end_tag(mut t: Tokenizer, lt: u64) {
+    let start = lt + 2
+    let name_end = tag_name_end(t.src, start)
+    let name = scraper.textcase.lower(t.src[start..name_end].clone())
+    let close = find_byte(t.src, name_end, '>')
+    if close == scraper.tree.NIL {
+        // EOF before `>`: the end tag is dropped.
+        t.pos = t.src.len()
+        return
+    }
+    t.pos = close + 1
+    let tok = bare(.EndTag)
+    push_token(mut t, Token { name: name, ..tok })
+}
+
+priv fn scan_start_tag(mut t: Tokenizer, lt: u64) {
+    let start = lt + 1
+    let name_end = tag_name_end(t.src, start)
+    let name = scraper.textcase.lower(t.src[start..name_end].clone())
+    let attrs: Vec<scraper.tree.Attr> = []
+    let i = name_end
+    let self_closing = false
+    let finished = false
+    let closed = false
+    while !finished {
+        i = skip_ws(t.src, i)
+        if i >= t.src.len() {
+            // EOF inside a tag: the tag is dropped (the spec's EOF-in-tag error).
+            finished = true
+        } else {
+            let c = t.src.byte(i)
+            if c == '>' {
+                closed = true
+                i += 1
+                finished = true
+            } else if c == '/' {
+                if byte_at(t.src, i + 1) == '>' {
+                    self_closing = true
+                    closed = true
+                    i += 2
+                    finished = true
+                } else {
+                    i += 1
+                }
+            } else {
+                let (attr, next) = read_attr(t.src, i)
+                let dup = false
+                for a in attrs {
+                    if a.name == attr.name {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    attrs.push(attr)
+                }
+                if next <= i {
+                    i += 1
+                } else {
+                    i = next
+                }
+            }
+        }
+    }
+    t.pos = i
+    if !closed {
+        return
+    }
+    let tok = bare(.StartTag)
+    push_token(mut t, Token { name: name, attrs: attrs, self_closing: self_closing, ..tok })
+}
+
+/// Reads one attribute at `i`: `name`, `name=value`, `name="value"`,
+/// `name='value'` or `name=value` unquoted. Returns (attr, next offset).
+priv fn read_attr(s: str, i: u64) -> (scraper.tree.Attr, u64) {
+    // `BeforeAttributeName`: the first character always starts the name, even
+    // `=`, `"`, `'` or `<` (errors, but they still begin an attribute name).
+    let start = i
+    let cur = i + 1
+    // `AttributeName`: whitespace, `/`, `=` and `>` end the name.
+    while cur < s.len() {
+        let c = s.byte(cur)
+        if scraper.textcase.is_ws(c) || c == '/' || c == '>' || c == '=' {
+            break
+        }
+        cur += 1
+    }
+    let name = scraper.textcase.lower(replace_nul_fffd(s[start..cur].clone()))
+    let j = skip_ws(s, cur)
+    if byte_at(s, j) != '=' {
+        return (scraper.tree.Attr { name: name, value: "" }, j)
+    }
+    j = skip_ws(s, j + 1)
+    if j >= s.len() {
+        return (scraper.tree.Attr { name: name, value: "" }, j)
+    }
+    let q = s.byte(j)
+    if q == '"' || q == '\'' {
+        let close = find_byte(s, j + 1, q)
+        if close == scraper.tree.NIL {
+            let value = replace_nul_fffd(html.decode_entities_in(s[j + 1..].clone(), .Attribute))
+            return (scraper.tree.Attr { name: name, value: value }, s.len())
+        }
+        let value = replace_nul_fffd(html.decode_entities_in(s[j + 1..close].clone(), .Attribute))
+        return (scraper.tree.Attr { name: name, value: value }, close + 1)
+    }
+    let vstart = j
+    let k = j
+    while k < s.len() {
+        let c = s.byte(k)
+        if scraper.textcase.is_ws(c) || c == '>' {
+            break
+        }
+        k += 1
+    }
+    let value = replace_nul_fffd(html.decode_entities_in(s[vstart..k].clone(), .Attribute))
+    (scraper.tree.Attr { name: name, value: value }, k)
+}
+
+/// Returns the next token, or an `Eof` token once exhausted.
+pub fn next(mut t: Tokenizer) -> Token {
+    // A scan can advance past input without producing a token (e.g. `</>`),
+    // so keep filling until a token exists or the input is exhausted.
+    let running = true
+    while running {
+        fill(mut t)
+        if t.qpos < t.queue.len() {
+            let tok = t.queue[t.qpos].clone()
+            t.qpos += 1
+            return tok
+        }
+        if t.done {
+            return eof_token()
+        }
+    }
+    eof_token()
+}
+
+test "data text and tags" {
+    let t = new("<p class=\"a\">hi</p>")
+    let a = next(mut t)
+    assert a.kind is .StartTag && a.name == "p" && a.attrs.len() == 1
+    assert a.attrs[0].name == "class" && a.attrs[0].value == "a"
+    let b = next(mut t)
+    assert b.kind is .Text && b.text == "hi"
+    let c = next(mut t)
+    assert c.kind is .EndTag && c.name == "p"
+    assert next(mut t).kind is .Eof
+}
+
+test "entities and plain text" {
+    let t = new("a &amp; b &lt;i&gt; c")
+    let a = next(mut t)
+    assert a.text == "a & b <i> c"
+    assert next(mut t).kind is .Eof
+}
+
+test "attributes in many shapes" {
+    let t = new("<input disabled data-x='1' y=2 z>")
+    let a = next(mut t)
+    assert a.name == "input" && a.attrs.len() == 4
+    assert a.attrs[0].name == "disabled" && a.attrs[0].value == ""
+    assert a.attrs[1].name == "data-x" && a.attrs[1].value == "1"
+    assert a.attrs[2].name == "y" && a.attrs[2].value == "2"
+    assert a.attrs[3].name == "z" && a.attrs[3].value == ""
+}
+
+test "duplicate attributes keep the first" {
+    let t = new("<a href=1 href=2>")
+    let a = next(mut t)
+    assert a.attrs.len() == 1 && a.attrs[0].value == "1"
+}
+
+test "comments and doctype" {
+    let t = new("<!-- hi --><!DOCTYPE html><p>")
+    let a = next(mut t)
+    assert a.kind is .Comment && a.text == " hi "
+    let b = next(mut t)
+    assert b.kind is .Doctype && b.name == "html"
+    let c = next(mut t)
+    assert c.kind is .StartTag && c.name == "p"
+}
+
+test "doctype with public id" {
+    let t = new("<!doctype HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">")
+    let a = next(mut t)
+    assert a.kind is .Doctype && a.name == "html"
+    assert a.public_id == "-//W3C//DTD HTML 4.01//EN"
+    assert a.system_id == "http://www.w3.org/TR/html4/strict.dtd"
+}
+
+test "self closing and stray bracket" {
+    let t = new("<br/>< div> 1 < 2")
+    let a = next(mut t)
+    assert a.name == "br" && a.self_closing
+    let all = ""
+    let b = next(mut t)
+    while b.kind is .Text {
+        all.push(b.text)
+        b = next(mut t)
+    }
+    assert all == "< div> 1 < 2"
+}
+
+test "raw text script" {
+    let t = new("<script>if (a < b) { x = \"</p>\" }</script><p>")
+    let a = next(mut t)
+    assert a.kind is .StartTag && a.name == "script"
+    enter_raw(mut t, "script", .RawText)
+    let b = next(mut t)
+    assert b.kind is .Text && b.text.contains("</p>")
+    let c = next(mut t)
+    assert c.kind is .EndTag && c.name == "script"
+    let d = next(mut t)
+    assert d.kind is .StartTag && d.name == "p"
+}
+
+test "rcdata decodes entities" {
+    let t = new("<title>a &amp; b</title>")
+    let a = next(mut t)
+    assert a.name == "title"
+    enter_raw(mut t, "title", .Rcdata)
+    let b = next(mut t)
+    assert b.text == "a & b"
+    assert next(mut t).kind is .EndTag
+}
+
+test "plaintext runs to eof" {
+    let t = new("<plaintext><b>x")
+    let a = next(mut t)
+    assert a.name == "plaintext"
+    enter_raw(mut t, "plaintext", .PlainText)
+    let b = next(mut t)
+    assert b.kind is .Text && b.text == "<b>x"
+    assert next(mut t).kind is .Eof
+}
+
+test "bogus comment and end tag oddities" {
+    let t = new("<?php x ?><p>a</p></>")
+    let a = next(mut t)
+    assert a.kind is .Comment
+    let b = next(mut t)
+    assert b.kind is .StartTag && b.name == "p"
+    let c = next(mut t)
+    assert c.kind is .Text && c.text == "a"
+    let d = next(mut t)
+    assert d.kind is .EndTag && d.name == "p"
+    assert next(mut t).kind is .Eof
+}
+
+test "unterminated tag at eof is dropped" {
+    let t = new("a<div class=")
+    let a = next(mut t)
+    assert a.kind is .Text && a.text == "a"
+    assert next(mut t).kind is .Eof
+}
+
+test "unterminated comment still emits" {
+    let t = new("a<!--x")
+    let a = next(mut t)
+    assert a.kind is .Text && a.text == "a"
+    let b = next(mut t)
+    assert b.kind is .Comment && b.text == "x"
+}
+
+test "CR and CRLF are normalized to LF" {
+    let t = new("a\rb\r\nc")
+    let a = next(mut t)
+    assert a.kind is .Text && a.text == "a\nb\nc"
+}
+
+test "a leading BOM is discarded" {
+    let t = new("\u{feff}<p>x")
+    let a = next(mut t)
+    assert a.kind is .StartTag && a.name == "p"
+}
+
+test "NUL in data text is a distinct Null token" {
+    let t = new("a\u{0000}b")
+    let a = next(mut t)
+    assert a.kind is .Text && a.text == "a"
+    let nul = next(mut t)
+    assert nul.kind is .Null
+    let b = next(mut t)
+    assert b.kind is .Text && b.text == "b"
+}
+
+test "NUL between no text is a single Null token" {
+    let t = new("\u{0000}")
+    assert next(mut t).kind is .Null
+    assert next(mut t).kind is .Eof
+}
+
+test "NUL in raw text and rcdata becomes U+FFFD" {
+    let t = new("<script>a\u{0000}b</script>")
+    let _s = next(mut t)
+    enter_raw(mut t, "script", .RawText)
+    let b = next(mut t)
+    assert b.text == "a\u{fffd}b"
+}
+
+test "NUL in attribute value becomes U+FFFD" {
+    let t = new("<p a=\"x\u{0000}y\">")
+    let a = next(mut t)
+    assert a.attrs[0].value == "x\u{fffd}y"
+}
+
+test "NUL in comment becomes U+FFFD" {
+    let t = new("<!--a\u{0000}b-->")
+    let a = next(mut t)
+    assert a.kind is .Comment && a.text == "a\u{fffd}b"
+}
+
+test "unterminated comment drops pending dashes at EOF" {
+    // Trailing `-`, `--`, `--!` are pending in the comment-end states and are
+    // not part of the comment data at EOF.
+    let t1 = new("e<!--a-")
+    let _e1 = next(mut t1)
+    let c1 = next(mut t1)
+    assert c1.kind is .Comment && c1.text == "a"
+    let t2 = new("e<!--a--")
+    let _e2 = next(mut t2)
+    let c2 = next(mut t2)
+    assert c2.kind is .Comment && c2.text == "a"
+    let t3 = new("e<!--a--!")
+    let _e3 = next(mut t3)
+    let c3 = next(mut t3)
+    assert c3.kind is .Comment && c3.text == "a"
+}
+
+test "whichever of --> and --!> comes first terminates a comment" {
+    let t = new("e<!--a--!>b-->")
+    let _e = next(mut t)
+    let c = next(mut t)
+    assert c.kind is .Comment && c.text == "a"
+    let rest = next(mut t)
+    assert rest.kind is .Text && rest.text == "b-->"
+    // `--!>` then `-->` separately.
+    let t2 = new("e<!--a--!>-->")
+    let _e2 = next(mut t2)
+    let c2 = next(mut t2)
+    assert c2.kind is .Comment && c2.text == "a"
+    let rest2 = next(mut t2)
+    assert rest2.kind is .Text && rest2.text == "-->"
+}
+
+test "comment end and abrupt forms" {
+    let forms = [
+        ("<!-->", "Comment", ""),
+        ("<!--->", "Comment", ""),
+        ("<!---->", "Comment", ""),
+        ("<!----->", "Comment", "-"),
+        ("<!-- -- -->", "Comment", " -- "),
+        ("<!--a--!>", "Comment", "a"),
+        ("<!--a--!>-->", "Comment", "a"),
+        ("<!--a<b-->", "Comment", "a<b"),
+    ]
+    for f in forms {
+        let t = new(f.0.clone())
+        let a = next(mut t)
+        assert a.kind is .Comment && a.text == f.2
+    }
+}
+
+test "CDATA opens only when the current node is foreign" {
+    let t = new("<svg><![CDATA[x<b>]]></svg>")
+    let _svg = next(mut t)
+    t.cdata_ok = true
+    let a = next(mut t)
+    assert a.kind is .Text && a.text == "x<b>"
+    let b = next(mut t)
+    assert b.kind is .EndTag && b.name == "svg"
+}
+
+test "CDATA without foreign context is a bogus comment" {
+    let t = new("<div><![CDATA[x]]></div>")
+    let _div = next(mut t)
+    t.cdata_ok = false
+    let a = next(mut t)
+    assert a.kind is .Comment
+}

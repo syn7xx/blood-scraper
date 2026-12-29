@@ -1,0 +1,575 @@
+namespace scraper.tree
+
+/// The "no node" sentinel: `u64` indexes into the arena, so the maximum value is free.
+pub const NIL: u64 = std.u64.MAX
+
+/// What a node is. Element nodes carry a lowercased tag name and attributes,
+/// text/comment/doctype nodes carry their raw contents in `text`.
+@derive(Copy, Eq)
+pub enum Kind {
+    Doc
+    Fragment
+    Element
+    Text
+    Comment
+    Doctype
+}
+
+/// One attribute of an element.
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+/// A flat tree node. Siblings and children are index links, so the arena owns
+/// everything and nothing borrows across nodes.
+pub struct Node {
+    pub kind: Kind
+    pub name: str
+    pub attrs: Vec<Attr>
+    pub text: str
+    /// 0 = HTML, 1 = SVG, 2 = MathML (only elements are ever foreign).
+    pub ns: u8
+    pub parent: u64
+    pub first: u64
+    pub last: u64
+    pub next: u64
+    pub prev: u64
+}
+
+/// A parsed HTML tree: document or fragment root plus the node arena.
+pub struct Doc {
+    pub nodes: Vec<Node>
+    pub root: u64
+}
+
+/// Builds a node with no links; every other constructor fills links in.
+priv fn bare_node(kind: Kind) -> Node {
+    Node {
+        kind: kind
+        name: ""
+        attrs: []
+        text: ""
+        ns: 0
+        parent: NIL
+        first: NIL
+        last: NIL
+        next: NIL
+        prev: NIL
+    }
+}
+
+pub fn new(kind: Kind) -> Doc {
+    let nodes = []
+    nodes.push(bare_node(kind))
+    Doc { nodes: nodes, root: 0 }
+}
+
+pub fn new_document() -> Doc { new(.Doc) }
+
+pub fn new_fragment() -> Doc { new(.Fragment) }
+
+pub fn len(d: Doc) -> u64 { d.nodes.len() }
+
+pub fn kind(d: Doc, i: u64) -> Kind { d.nodes[i].kind }
+
+pub fn is_element(d: Doc, i: u64) -> bool { d.nodes[i].kind is .Element }
+
+/// Allocates a detached node of `kind` and returns its index.
+pub fn orphan(mut d: Doc, kind: Kind) -> u64 {
+    let idx = d.nodes.len()
+    d.nodes.push(bare_node(kind))
+    idx
+}
+
+/// Appends a new node of `kind` under `parent` and returns its index.
+pub fn create(mut d: Doc, kind: Kind, parent: u64) -> u64 {
+    let idx = orphan(mut d, kind)
+    append(mut d, parent, idx)
+    idx
+}
+
+/// Moves every child of `from` into `to`, keeping their order.
+pub fn reparent_children(mut d: Doc, from: u64, to: u64) {
+    loop {
+        let c = d.nodes[from].first
+        if c == NIL {
+            return
+        }
+        append(mut d, to, c)
+    }
+}
+
+test "orphan then append" {
+    let d = new_document()
+    let e = orphan(mut d, .Element)
+    set_name(mut d, e, "x")
+    assert d.nodes[e].parent == NIL
+    append(mut d, d.root, e)
+    assert d.nodes[e].parent == d.root
+}
+
+/// Appends a whole node value under `parent` and returns its index.
+pub fn push_node(mut d: Doc, move node: Node, parent: u64) -> u64 {
+    let idx = d.nodes.len()
+    d.nodes.push(node)
+    append(mut d, parent, idx)
+    idx
+}
+
+/// Links an existing node under `parent` as its last child.
+pub fn append(mut d: Doc, parent: u64, child: u64) {
+    detach(mut d, child)
+    let last = d.nodes[parent].last
+    d.nodes[child].parent = parent
+    d.nodes[child].prev = last
+    d.nodes[child].next = NIL
+    if last == NIL {
+        d.nodes[parent].first = child
+    } else {
+        d.nodes[last].next = child
+    }
+    d.nodes[parent].last = child
+}
+
+/// Links an existing node as the first child of `parent`.
+pub fn prepend(mut d: Doc, parent: u64, child: u64) {
+    detach(mut d, child)
+    let first = d.nodes[parent].first
+    d.nodes[child].parent = parent
+    d.nodes[child].prev = NIL
+    d.nodes[child].next = first
+    if first == NIL {
+        d.nodes[parent].last = child
+    } else {
+        d.nodes[first].prev = child
+    }
+    d.nodes[parent].first = child
+}
+
+/// Links an existing node directly before `sibling`.
+pub fn insert_before(mut d: Doc, sibling: u64, child: u64) {
+    let parent = d.nodes[sibling].parent
+    if parent == NIL {
+        return
+    }
+    detach(mut d, child)
+    let prev = d.nodes[sibling].prev
+    d.nodes[child].parent = parent
+    d.nodes[child].prev = prev
+    d.nodes[child].next = sibling
+    d.nodes[sibling].prev = child
+    if prev == NIL {
+        d.nodes[parent].first = child
+    } else {
+        d.nodes[prev].next = child
+    }
+}
+
+/// Unlinks a node from its parent without destroying it.
+pub fn detach(mut d: Doc, node: u64) {
+    let parent = d.nodes[node].parent
+    if parent == NIL {
+        return
+    }
+    let prev = d.nodes[node].prev
+    let next = d.nodes[node].next
+    if prev == NIL {
+        d.nodes[parent].first = next
+    } else {
+        d.nodes[prev].next = next
+    }
+    if next == NIL {
+        d.nodes[parent].last = prev
+    } else {
+        d.nodes[next].prev = prev
+    }
+    d.nodes[node].parent = NIL
+    d.nodes[node].prev = NIL
+    d.nodes[node].next = NIL
+}
+
+/// Direct children in document order.
+pub fn children(d: Doc, parent: u64) -> Vec<u64> {
+    let out = []
+    let c = d.nodes[parent].first
+    while c != NIL {
+        out.push(c)
+        c = d.nodes[c].next
+    }
+    out
+}
+
+/// Every node below `parent` in document order (excluding `parent`).
+pub fn descendants(d: Doc, parent: u64) -> Vec<u64> {
+    let out = []
+    collect_desc(d, parent, mut out)
+    out
+}
+
+priv fn collect_desc(d: Doc, parent: u64, mut out: Vec<u64>) {
+    let c = d.nodes[parent].first
+    while c != NIL {
+        out.push(c)
+        collect_desc(d, c, mut out)
+        c = d.nodes[c].next
+    }
+}
+
+pub fn parent_of(d: Doc, i: u64) -> u64 { d.nodes[i].parent }
+
+pub fn attr_value(d: Doc, i: u64, name: str) -> Option<str> {
+    for a in d.nodes[i].attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn has_attr(d: Doc, i: u64, name: str) -> bool {
+    for a in d.nodes[i].attrs {
+        if a.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds an attribute (first occurrence wins, as in HTML parsing).
+pub fn add_attr(mut d: Doc, i: u64, name: str, value: str) {
+    if !has_attr(d, i, name) {
+        d.nodes[i].attrs.push(Attr { name: name.clone(), value: value.clone() })
+    }
+}
+
+/// Sets or replaces an attribute.
+pub fn set_attr(mut d: Doc, i: u64, name: str, value: str) {
+    let pos = NIL
+    for k in 0..d.nodes[i].attrs.len() {
+        if d.nodes[i].attrs[k].name == name {
+            pos = k
+            break
+        }
+    }
+    if pos == NIL {
+        d.nodes[i].attrs.push(Attr { name: name.clone(), value: value.clone() })
+    } else {
+        d.nodes[i].attrs[pos].value = value.clone()
+    }
+}
+
+pub fn set_name(mut d: Doc, i: u64, name: str) {
+    d.nodes[i].name = name.clone()
+}
+
+pub fn ns(d: Doc, i: u64) -> u8 { d.nodes[i].ns }
+
+pub fn set_ns(mut d: Doc, i: u64, ns: u8) {
+    d.nodes[i].ns = ns
+}
+
+pub fn set_text(mut d: Doc, i: u64, text: str) {
+    d.nodes[i].text = text.clone()
+}
+
+pub fn push_text(mut d: Doc, i: u64, text: str) {
+    d.nodes[i].text.push(text)
+}
+
+/// Appends text under `parent`, merging into a trailing text node like a real
+/// HTML parser does.
+pub fn append_text(mut d: Doc, parent: u64, text: str) {
+    if text.len() == 0 {
+        return
+    }
+    let last = d.nodes[parent].last
+    if last != NIL && d.nodes[last].kind is .Text {
+        d.nodes[last].text.push(text)
+        return
+    }
+    let idx = create(mut d, .Text, parent)
+    d.nodes[idx].text = text.clone()
+}
+
+/// The closest open element with tag `name`, searching from `node` upwards.
+pub fn ancestor_element(d: Doc, node: u64, name: str) -> u64 {
+    let cur = d.nodes[node].parent
+    while cur != NIL {
+        if d.nodes[cur].kind is .Element && d.nodes[cur].name == name {
+            return cur
+        }
+        cur = d.nodes[cur].parent
+    }
+    NIL
+}
+
+/// The immediate parent if it is an element, else NIL. This is the HTML spec's
+/// `ElementRef::parent_element`: it does NOT skip over non-element nodes, so a
+/// `<template>`'s contents (whose parent is a `.Fragment`) have no element
+/// parent — combinators and `:has` therefore stop at the template boundary.
+pub fn parent_element(d: Doc, node: u64) -> u64 {
+    let cur = d.nodes[node].parent
+    if cur != NIL && d.nodes[cur].kind is .Element {
+        return cur
+    }
+    NIL
+}
+
+/// The nearest ancestor element (skipping non-element nodes), or NIL.
+pub fn ancestor_element_any(d: Doc, node: u64) -> u64 {
+    let cur = d.nodes[node].parent
+    while cur != NIL {
+        if d.nodes[cur].kind is .Element {
+            return cur
+        }
+        cur = d.nodes[cur].parent
+    }
+    NIL
+}
+
+/// The first element child (skipping text/comment/fragment nodes), or NIL.
+/// A `<template>`'s only child is a `.Fragment`, so this returns NIL for a
+/// template — matching the reference's `first_element_child`.
+pub fn first_element_child(d: Doc, node: u64) -> u64 {
+    let cur = d.nodes[node].first
+    while cur != NIL {
+        if d.nodes[cur].kind is .Element {
+            return cur
+        }
+        cur = d.nodes[cur].next
+    }
+    NIL
+}
+
+pub fn prev_element(d: Doc, node: u64) -> u64 {
+    let cur = d.nodes[node].prev
+    while cur != NIL {
+        if d.nodes[cur].kind is .Element {
+            return cur
+        }
+        cur = d.nodes[cur].prev
+    }
+    NIL
+}
+
+pub fn next_element(d: Doc, node: u64) -> u64 {
+    let cur = d.nodes[node].next
+    while cur != NIL {
+        if d.nodes[cur].kind is .Element {
+            return cur
+        }
+        cur = d.nodes[cur].next
+    }
+    NIL
+}
+
+/// 1-based position among element siblings (ignores text/comments).
+pub fn element_index(d: Doc, node: u64) -> u64 {
+    let n: u64 = 1
+    let cur = prev_element(d, node)
+    while cur != NIL {
+        n += 1
+        cur = prev_element(d, cur)
+    }
+    n
+}
+
+/// Number of element siblings, counting `node` itself.
+pub fn element_count(d: Doc, node: u64) -> u64 {
+    let n: u64 = 1
+    let cur = prev_element(d, node)
+    while cur != NIL {
+        n += 1
+        cur = prev_element(d, cur)
+    }
+    cur = next_element(d, node)
+    while cur != NIL {
+        n += 1
+        cur = next_element(d, cur)
+    }
+    n
+}
+
+/// 1-based position among element siblings sharing the node's tag name.
+pub fn type_index(d: Doc, node: u64) -> u64 {
+    let name = d.nodes[node].name.clone()
+    let n: u64 = 1
+    let cur = prev_element(d, node)
+    while cur != NIL {
+        if d.nodes[cur].name == name {
+            n += 1
+        }
+        cur = prev_element(d, cur)
+    }
+    n
+}
+
+/// Count of element siblings that share the node's tag name, `node` included.
+pub fn type_count(d: Doc, node: u64) -> u64 {
+    let name = d.nodes[node].name.clone()
+    let n: u64 = 1
+    let cur = prev_element(d, node)
+    while cur != NIL {
+        if d.nodes[cur].name == name {
+            n += 1
+        }
+        cur = prev_element(d, cur)
+    }
+    cur = next_element(d, node)
+    while cur != NIL {
+        if d.nodes[cur].name == name {
+            n += 1
+        }
+        cur = next_element(d, cur)
+    }
+    n
+}
+
+/// True when the element has no element or text children.
+pub fn is_empty_element(d: Doc, node: u64) -> bool {
+    let c = d.nodes[node].first
+    while c != NIL {
+        if d.nodes[c].kind is .Element || d.nodes[c].kind is .Text {
+            return false
+        }
+        c = d.nodes[c].next
+    }
+    true
+}
+
+/// All text below `node`, concatenated in document order.
+pub fn text_content(d: Doc, node: u64) -> str {
+    let out = ""
+    collect_text(d, node, mut out)
+    out
+}
+
+priv fn collect_text(d: Doc, node: u64, mut out: str) {
+    let c = d.nodes[node].first
+    while c != NIL {
+        if d.nodes[c].kind is .Text {
+            out.push(d.nodes[c].text)
+        } else if d.nodes[c].kind is .Element || d.nodes[c].kind is .Fragment {
+            collect_text(d, c, mut out)
+        }
+        c = d.nodes[c].next
+    }
+}
+
+/// Splits a `class` attribute into its non-empty classes.
+pub fn classes(d: Doc, node: u64) -> Vec<str> {
+    let out = []
+    let cls = attr_value(d, node, "class") ?? ""
+    for part in split_ascii_ws(cls) {
+        out.push(part.clone())
+    }
+    out
+}
+
+/// ASCII whitespace split of a `str` (the same set HTML uses for classes).
+pub fn split_ascii_ws(s: str) -> Vec<str> {
+    let out = []
+    let start = 0
+    let i = 0
+    while i < s.len() {
+        if is_ascii_ws(s.byte(i)) {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        out.push(s[start..].clone())
+    }
+    out
+}
+
+pub fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0c'
+}
+
+test "a bare document holds just its root" {
+    let d = new_document()
+    assert d.nodes.len() == 1
+    assert kind(d, d.root) is .Doc
+    assert !is_element(d, d.root)
+}
+
+test "tree shape" {
+    let d = new_document()
+    let html = create(mut d, .Element, d.root)
+    set_name(mut d, html, "html")
+    let body = create(mut d, .Element, html)
+    set_name(mut d, body, "body")
+    let p1 = create(mut d, .Element, body)
+    set_name(mut d, p1, "p")
+    let p2 = create(mut d, .Element, body)
+    set_name(mut d, p2, "p")
+    append_text(mut d, p1, "a")
+    append_text(mut d, p1, "b")
+    assert children(d, body) == [p1, p2]
+    assert children(d, p1).len() == 1
+    assert text_content(d, p1) == "ab"
+    assert element_index(d, p2) == 2
+    assert element_count(d, p2) == 2
+    assert type_index(d, p2) == 2
+    assert prev_element(d, p2) == p1
+    assert next_element(d, p1) == p2
+    assert parent_element(d, p1) == body
+    assert ancestor_element(d, p1, "html") == html
+    assert is_empty_element(d, p2)
+    assert !is_empty_element(d, p1)
+    add_attr(mut d, p1, "class", "x  y\tz")
+    assert attr_value(d, p1, "class") == .Some("x  y\tz")
+    assert classes(d, p1).len() == 3
+    assert classes(d, p1)[2] == "z"
+    assert attr_value(d, p1, "nope").is_none()
+    set_attr(mut d, p1, "id", "one")
+    set_attr(mut d, p1, "id", "two")
+    assert attr_value(d, p1, "id") == .Some("two")
+    assert d.nodes[p1].attrs.len() == 2
+}
+
+test "detach insert and prepend" {
+    let d = new_document()
+    let root = d.root
+    let a = create(mut d, .Element, root)
+    let b = create(mut d, .Element, root)
+    let c = create(mut d, .Element, root)
+    assert children(d, root) == [a, b, c]
+    detach(mut d, b)
+    assert children(d, root) == [a, c]
+    insert_before(mut d, a, b)
+    assert children(d, root) == [b, a, c]
+    prepend(mut d, root, c)
+    assert children(d, root) == [c, b, a]
+    let first_child = create(mut d, .Element, b)
+    append_text(mut d, b, "hi")
+    let text_node = d.nodes[b].last
+    assert descendants(d, root) == [c, b, first_child, text_node, a]
+    assert d.nodes[b].first == first_child
+}
+
+/// The previous sibling node of any kind, or NIL.
+pub fn prev_sibling_node(d: Doc, node: u64) -> u64 { d.nodes[node].prev }
+
+/// The next sibling node of any kind, or NIL.
+pub fn next_sibling_node(d: Doc, node: u64) -> u64 { d.nodes[node].next }
+
+/// Moves `node` to be the last child of `parent`.
+pub fn reparent(mut d: Doc, node: u64, parent: u64) {
+    detach(mut d, node)
+    append(mut d, parent, node)
+}
+
+test "sibling helpers" {
+    let d = new_document()
+    let a = create(mut d, .Element, 0)
+    let b = create(mut d, .Element, 0)
+    assert prev_sibling_node(d, b) == a
+    assert next_sibling_node(d, a) == b
+    assert prev_sibling_node(d, a) == NIL
+}

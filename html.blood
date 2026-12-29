@@ -1,0 +1,250 @@
+namespace scraper.html
+
+/// A parsed HTML tree: the parser output plus the operations the scraper CLI
+/// and library expose (`select`, `html`, `inner_html`, `text`, `attr`, ...).
+pub struct Html {
+    pub doc: scraper.tree.Doc
+}
+
+/// Parses `source` as a full HTML document.
+pub fn parse_document(source: str) -> Html {
+    Html { doc: scraper.parse.document(source) }
+}
+
+/// Parses `source` as an HTML fragment.
+pub fn parse_fragment(source: str) -> Html {
+    Html { doc: scraper.parse.fragment(source) }
+}
+
+/// The root `<html>` element, or NIL for a fragment without one.
+pub fn root_element(h: Html) -> u64 {
+    let d = h.doc
+    let c = d.nodes[d.root].first
+    while c != scraper.tree.NIL {
+        if d.nodes[c].kind is .Element {
+            return c
+        }
+        c = d.nodes[c].next
+    }
+    scraper.tree.NIL
+}
+
+/// Serializes the whole document (document node children included).
+pub fn html(h: Html) -> str {
+    let out = ""
+    let d = h.doc
+    let c = d.nodes[d.root].first
+    while c != scraper.tree.NIL {
+        serialize_node(d, c, mut out)
+        c = d.nodes[c].next
+    }
+    out
+}
+
+/// Serializes one node and its subtree.
+pub fn serialize_node(d: scraper.tree.Doc, node: u64, mut out: str) {
+    match d.nodes[node].kind {
+        .Element => {
+            scraper.ser.write_start(d, node, mut out)
+            // Only HTML elements can be void; `<svg><input>` is a foreign
+            // element that always gets an end tag.
+            if d.nodes[node].ns == 0 && scraper.consts.is_void(d.nodes[node].name) {
+                return
+            }
+            // Raw-text serialization only applies to HTML elements; an
+            // `<svg><style>` or `<svg><title>` is a normal foreign element.
+            let raw = d.nodes[node].ns == 0 && scraper.ser.raw_text_parent(d.nodes[node].name)
+            let c = d.nodes[node].first
+            while c != scraper.tree.NIL {
+                if d.nodes[c].kind is .Text && raw {
+                    out.push(d.nodes[c].text)
+                } else {
+                    serialize_node(d, c, mut out)
+                }
+                c = d.nodes[c].next
+            }
+            scraper.ser.write_end(d, node, mut out)
+        }
+        .Text => scraper.ser.escape_text(d.nodes[node].text, mut out)
+        .Comment => {
+            out.push("<!--")
+            out.push(d.nodes[node].text)
+            out.push("-->")
+        }
+        .Doctype => {
+            out.push("<!DOCTYPE ")
+            out.push(d.nodes[node].name)
+            out.push(">")
+        }
+        .Doc => {}
+        .Fragment => {
+            // A template-contents fragment (or the fragment root) emits no tags
+            // but serializes its children inline, so `<template>` contents still
+            // round-trip byte-for-byte.
+            let c = d.nodes[node].first
+            while c != scraper.tree.NIL {
+                serialize_node(d, c, mut out)
+                c = d.nodes[c].next
+            }
+        }
+    }
+}
+
+/// `element.html()`: the element's own start tag, contents and end tag.
+pub fn element_html(h: Html, node: u64) -> str {
+    let out = ""
+    serialize_node(h.doc, node, mut out)
+    out
+}
+
+/// `element.inner_html()`: only the element's contents.
+pub fn inner_html(h: Html, node: u64) -> str {
+    let out = ""
+    let d = h.doc
+    let c = d.nodes[node].first
+    while c != scraper.tree.NIL {
+        if d.nodes[c].kind is .Text {
+            scraper.ser.escape_text(d.nodes[c].text, mut out)
+        } else {
+            serialize_node(d, c, mut out)
+        }
+        c = d.nodes[c].next
+    }
+    out
+}
+
+/// The concatenated text of every descendant text node.
+pub fn text(h: Html, node: u64) -> str {
+    scraper.tree.text_content(h.doc, node)
+}
+
+/// An attribute value, or empty when absent (matching the CLI's `-a`).
+pub fn attr(h: Html, node: u64, name: str) -> str {
+    scraper.tree.attr_value(h.doc, node, name) ?? ""
+}
+
+pub fn has_attr(h: Html, node: u64, name: str) -> bool {
+    scraper.tree.has_attr(h.doc, node, name)
+}
+
+/// The `id` attribute, or empty.
+pub fn id(h: Html, node: u64) -> str {
+    attr(h, node, "id")
+}
+
+/// The element's tag name as the parser stored it.
+pub fn name(h: Html, node: u64) -> str {
+    h.doc.nodes[node].name.clone()
+}
+
+/// The `class` attribute's classes joined by a single space.
+pub fn classes(h: Html, node: u64) -> str {
+    std.text.join(scraper.tree.classes(h.doc, node), " ")
+}
+
+test "fragment root is html" {
+    let h = parse_fragment("<ul><li>a</li></ul>")
+    let root = first_element(h)
+    assert name(h, root) == "html"
+}
+
+test "document text and html" {
+    let h = parse_fragment("<ul><li>Foo</li><li>Bar</li></ul>")
+    let ul = find(h, "ul")
+    assert name(h, ul) == "ul"
+    assert inner_html(h, ul) == "<li>Foo</li><li>Bar</li>"
+    assert element_html(h, ul) == "<ul><li>Foo</li><li>Bar</li></ul>"
+    assert text(h, ul) == "FooBar"
+    assert html(h) == "<html><ul><li>Foo</li><li>Bar</li></ul></html>"
+}
+
+priv fn first_element(h: Html) -> u64 {
+    let d = h.doc
+    let c = d.nodes[d.root].first
+    while c != scraper.tree.NIL {
+        if d.nodes[c].kind is .Element {
+            return c
+        }
+        c = d.nodes[c].next
+    }
+    scraper.tree.NIL
+}
+
+/// Finds the first element with `tag` anywhere below the root.
+pub fn find(h: Html, tag: str) -> u64 { find_from(h.doc, h.doc.root, tag) }
+
+priv fn find_from(d: scraper.tree.Doc, node: u64, tag: str) -> u64 {
+    let c = d.nodes[node].first
+    while c != scraper.tree.NIL {
+        if d.nodes[c].kind is .Element && d.nodes[c].name == tag {
+            return c
+        }
+        let deeper = find_from(d, c, tag)
+        if deeper != scraper.tree.NIL {
+            return deeper
+        }
+        c = d.nodes[c].next
+    }
+    scraper.tree.NIL
+}
+
+test "attributes and classes" {
+    let h = parse_fragment("<a href=\"/x\" class=\"one two\" id=me>t</a>")
+    let a = find(h, "a")
+    assert attr(h, a, "href") == "/x"
+    assert attr(h, a, "missing") == ""
+    assert has_attr(h, a, "id")
+    assert id(h, a) == "me"
+    assert classes(h, a) == "one two"
+}
+
+test "doctype round trips" {
+    let h = parse_document("<!DOCTYPE html><title>x</title>")
+    assert html(h).starts_with("<!DOCTYPE html>")
+    assert html(h).contains("<title>x</title>")
+}
+
+test "script text is raw in element html, escaped inside" {
+    let h = parse_fragment("<script>if (a < b) {}</script>")
+    let s = find(h, "script")
+    assert element_html(h, s) == "<script>if (a < b) {}</script>"
+    assert inner_html(h, s) == "if (a &lt; b) {}"
+}
+
+test "void elements serialize without end tags" {
+    let h = parse_fragment("<div><br><img src=\"x\"></div>")
+    let div = find(h, "div")
+    assert inner_html(h, div) == "<br><img src=\"x\">"
+}
+
+/// The element's classes, sorted and deduplicated (scraper's `Classes` iterator).
+pub fn classes_sorted(h: Html, node: u64) -> Vec<str> {
+    let out = scraper.tree.classes(h.doc, node)
+    out.sort()
+    let deduped = []
+    for c in out {
+        let seen = false
+        for d in deduped {
+            if d == c {
+                seen = true
+            }
+        }
+        if !seen {
+            deduped.push(c.clone())
+        }
+    }
+    deduped
+}
+
+/// The classes joined by one space, the CLI's `--classes` output.
+pub fn classes_line(h: Html, node: u64) -> str {
+    std.text.join(classes_sorted(h, node), " ")
+}
+
+test "classes are sorted and deduplicated" {
+    let h = parse_fragment("<p class=\"zeta alpha alpha beta\">x</p>")
+    let p = find(h, "p")
+    assert classes_line(h, p) == "alpha beta zeta"
+    let q = parse_fragment("<p>x</p>")
+    assert classes_line(q, find(q, "p")) == ""
+}

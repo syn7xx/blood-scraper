@@ -1,0 +1,2 @@
+<html><head><script>if (a < b) { x = "</p>" }</script><style>p { color: red }</style></head><body><textarea>&lt;b&gt;not bold&lt;/b&gt;</textarea><title>a &amp; b</title>
+</body></html>

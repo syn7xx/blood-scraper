@@ -1,0 +1,44 @@
+namespace scraper.tests
+
+/// Golden tests: parse each HTML fixture and compare the full serialization to
+/// its checked-in `.expected` snapshot. These lock in the tree-construction and
+/// serializer behaviour without needing any external reference.
+const CASES: [str; 39] = [
+    "attributes", "basic", "bom", "br_hr", "cdata", "comments", "crlf", "deep",
+    "empty_elements", "empty", "entities", "entity_torture", "foreign_scope",
+    "forms", "fragmentish", "frameset", "links", "lists", "media", "meta_head",
+    "misnested", "mixedcase", "nested_lists", "nested_table", "pre_lf", "raw",
+    "realworld", "select_options", "siblings", "special_chars", "style_attr",
+    "svg", "table_complex", "table_foster", "table", "template_contents",
+    "template_table", "unclosed", "whitespace",
+]
+
+fn read_input(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/cases/$name.html")?
+}
+
+fn read_expected(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/golden/$name.expected")?
+}
+
+/// The serialized root `<html>` element for `source`, as the CLI's
+/// `-d -H html` prints it (without the CLI's trailing newline).
+pub fn serialize_document(source: str) -> str {
+    let h = scraper.html.parse_document(source)
+    scraper.html.element_html(h, scraper.html.root_element(h))
+}
+
+pub fn check_case(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let source = read_input(name)?
+    let expected = read_expected(name)?
+    let actual = serialize_document(source)
+    assert actual == expected
+}
+
+test "every fixture matches its golden snapshot" {
+    provide { std.sys.Host } {
+        for name in CASES {
+            check_case(name)?
+        }
+    }
+}

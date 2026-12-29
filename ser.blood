@@ -1,0 +1,114 @@
+namespace scraper.ser
+
+/// Elements whose text content is written verbatim (no entity escaping).
+pub fn raw_text_parent(name: str) -> bool {
+    match name {
+        "style" => true
+        "script" => true
+        "xmp" => true
+        "iframe" => true
+        "noembed" => true
+        "noframes" => true
+        "plaintext" => true
+        _ => false
+    }
+}
+
+/// Writes one start tag, escaping attribute values as the HTML serializer does.
+pub fn write_start(d: scraper.tree.Doc, node: u64, mut out: str) {
+    out.push("<")
+    out.push(d.nodes[node].name)
+    for a in d.nodes[node].attrs {
+        out.push(" ")
+        out.push(a.name)
+        out.push("=\"")
+        escape_attr(a.value, mut out)
+        out.push("\"")
+    }
+    out.push(">")
+}
+
+pub fn write_end(d: scraper.tree.Doc, node: u64, mut out: str) {
+    out.push("</")
+    out.push(d.nodes[node].name)
+    out.push(">")
+}
+
+/// Escapes text for an element body: `&`, `<`, `>` and U+00A0.
+pub fn escape_text(s: str, mut out: str) {
+    let i = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            out.push("&amp;")
+            i += 1
+        } else if c == '<' {
+            out.push("&lt;")
+            i += 1
+        } else if c == '>' {
+            out.push("&gt;")
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            if d.c == 160 {
+                out.push("&nbsp;")
+            } else {
+                out.push(s[i..i + d.len].clone())
+            }
+            i += d.len
+        }
+    }
+}
+
+/// Escapes a double-quoted attribute value: `&`, `"` and U+00A0.
+pub fn escape_attr(s: str, mut out: str) {
+    let i = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            out.push("&amp;")
+            i += 1
+        } else if c == '"' {
+            out.push("&quot;")
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            if d.c == 160 {
+                out.push("&nbsp;")
+            } else {
+                out.push(s[i..i + d.len].clone())
+            }
+            i += d.len
+        }
+    }
+}
+
+test "escaping text" {
+    let out = ""
+    escape_text("a<b>&c", mut out)
+    assert out == "a&lt;b&gt;&amp;c"
+}
+
+test "escaping attributes" {
+    let out = ""
+    escape_attr("a\"b&c", mut out)
+    assert out == "a&quot;b&amp;c"
+}
+
+test "nbsp becomes an entity" {
+    let out = ""
+    escape_text("a\u{00a0}b", mut out)
+    assert out == "a&nbsp;b"
+}
+
+test "nbsp in attributes becomes an entity" {
+    let out = ""
+    escape_attr("a\u{00a0}b", mut out)
+    assert out == "a&nbsp;b"
+}
+
+test "multi byte text is preserved" {
+    let out = ""
+    escape_text("привет&мир", mut out)
+    assert out == "привет&amp;мир"
+}

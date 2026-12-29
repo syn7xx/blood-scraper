@@ -1,0 +1,231 @@
+namespace scraper.app
+
+/// The built-in `scraper.1` man page, installed by `--install-man-page`.
+pub const MAN_PAGE: str = r#".Dd December 29, 2026
+.Dt SCRAPER 1
+.Os
+.
+.Sh NAME
+.Nm scraper
+.Nd query HTML with CSS selectors
+.
+.Sh SYNOPSIS
+.Nm
+.Op Fl HIcint
+.Op Fl a Ar attr
+.Op Fl d | f
+.Ar selector
+.Op Ar
+.
+.Sh DESCRIPTION
+The
+.Nm
+utility parses HTML and prints elements that match a CSS selector.
+Each match is written on its own line.
+.
+.Pp
+The arguments are as follows:
+.Bl -tag -width Ds
+.
+.It Fl H , Fl \-html
+Print the HTML of the matching elements.
+This is the default.
+.
+.It Fl I , Fl \-inner\-html
+Print the inner HTML of the matching elements.
+.
+.It Fl a Ar attr , Fl \-attr Ar attr
+Print the value of the attribute
+.Ar attr
+of the matching elements.
+.
+.It Fl c , Fl \-classes
+Print the classes of the matching elements.
+.
+.It Fl d , Fl \-document
+Parse the input as HTML documents.
+This is the default.
+.
+.It Fl f , Fl \-fragment
+Parse the input as HTML fragments.
+.
+.It Fl i , Fl \-id
+Print the IDs of the matching elements.
+.
+.It Fl n , Fl \-name
+Print the names of the matching elements.
+.
+.It Fl t , Fl \-text
+Print the text of the matching elements.
+.El
+.
+.Sh EXIT STATUS
+The
+.Nm
+utility exits 0 on success,
+1 if no elements match,
+and >1 if an error occurs.
+"#
+
+/// Writes `s` to stdout.
+pub fn write_stdout(s: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    true
+}
+
+/// Reads a whole file as text.
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// Reads all of stdin as text.
+pub fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+/// Installs the embedded man page under `dir` (appending `man1` when missing).
+pub fn install_man_page(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = if dir.ends_with("man1") { dir.clone() } else { std.path.join(dir, "man1") }
+    std.sys.Fs.make_dir_all(base)?
+    let target = std.path.join(base, "scraper.1")
+    std.sys.Fs.write(target, std.bytes.of_str(MAN_PAGE))?
+    true
+}
+
+/// Parses `source` as a document or fragment and prints one line per match.
+pub fn query(source: str, opts: scraper.cli.Opts, selector: scraper.css.Selector) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = if opts.fragment {
+        scraper.html.parse_fragment(source)
+    } else {
+        scraper.html.parse_document(source)
+    }
+    let out = ""
+    let matched = scrape_tree(h.doc, selector, scraper.cli.output_of(opts), mut out)
+    if matched {
+        std.sys.Stdio.write_out(out)?
+    }
+    matched
+}
+
+/// Collects one output line for every element in the tree that matches.
+///
+/// The scan follows the reference scraper: it walks the node arena in
+/// allocation order (its `tree.nodes()`), not document order. The two differ
+/// only when foster parenting moves a node, and the output order must match.
+pub fn scrape_tree(d: scraper.tree.Doc, selector: scraper.css.Selector, output: scraper.cli.Output, mut out: str) -> bool {
+    let found = false
+    let i = 0
+    while i < d.nodes.len() {
+        let node = d.nodes[i]
+        if node.kind is .Element && node.parent != scraper.tree.NIL && scraper.match.matches(d, i, selector) {
+            render(d, i, output, mut out)
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn render(d: scraper.tree.Doc, node: u64, output: scraper.cli.Output, mut out: str) {
+    let view = scraper.html.Html { doc: d.clone() }
+    match output {
+        .Html => out.push(scraper.html.element_html(view, node))
+        .InnerHtml => out.push(scraper.html.inner_html(view, node))
+        .Attr { name } => out.push(scraper.html.attr(view, node, name))
+        .Classes => out.push(scraper.html.classes_line(view, node))
+        .Id => out.push(scraper.html.id(view, node))
+        .Name => out.push(scraper.html.name(view, node))
+        .Text => out.push(scraper.html.text(view, node))
+    }
+    out.push("\n")
+}
+
+/// How a CLI run ended, mapped to the exit status in `main`.
+@derive(Copy, Eq)
+pub enum Outcome {
+    Matched
+    NoMatch
+    Usage
+}
+
+/// Runs the CLI: reads stdin or files, prints matches, and reports the outcome.
+pub fn run(opts: scraper.cli.Opts) -> Outcome needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if opts.free.len() == 0 {
+        std.sys.Stdio.eprintln("scraper: missing selector")
+        return .Usage
+    }
+    let selector = try {
+        scraper.css.parse(opts.free[0])?
+    } catch {
+        scraper.css.Invalid { message } => {
+            std.sys.Stdio.eprintln("scraper: invalid selector: $message")
+            return .Usage
+        }
+    }
+    let matched = false
+    if opts.free.len() <= 1 {
+        let source = read_stdin() ?? ""
+        matched = query(source, opts, selector)?
+    } else {
+        let i = 1
+        let running = true
+        while running && i < opts.free.len() {
+            let path = opts.free[i].clone()
+            let loaded = try { read_file(path)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("scraper: could not read $path")
+                    return .Usage
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("scraper: $path is not UTF-8")
+                    return .Usage
+                }
+            }
+            if query(loaded, opts, selector)? {
+                matched = true
+                // The reference CLI stops at the first matching file.
+                running = false
+            }
+            i += 1
+        }
+    }
+    if matched { .Matched } else { .NoMatch }
+}
+
+test "query prints text of matches" {
+    provide { std.sys.Stdio.Capture } {
+        let opts = scraper.cli.empty()
+        opts.text = true
+        let sel = (scraper.css.parse("li") catch { scraper.css.Invalid { .. } => scraper.css.empty_selector() })
+        let m = query("<ul><li>a</li><li>b</li></ul>", opts, sel)?
+        assert m
+        assert std.sys.Stdio.Capture.stdout_text()? == "a\nb\n"
+    }
+}
+
+test "query defaults to element HTML" {
+    provide { std.sys.Stdio.Capture } {
+        let opts = scraper.cli.empty()
+        let sel = (scraper.css.parse("li") catch { scraper.css.Invalid { .. } => scraper.css.empty_selector() })
+        let m = query("<ul><li>a</li></ul>", opts, sel)?
+        assert m
+        assert std.sys.Stdio.Capture.stdout_text()? == "<li>a</li>\n"
+    }
+}
+
+test "query reports no match" {
+    provide { std.sys.Stdio.Capture } {
+        let opts = scraper.cli.empty()
+        let sel = (scraper.css.parse("nope") catch { scraper.css.Invalid { .. } => scraper.css.empty_selector() })
+        let m = query("<p>x</p>", opts, sel)?
+        assert !m
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "man page is embedded" {
+    assert MAN_PAGE.contains(".Dt SCRAPER 1")
+    assert MAN_PAGE.contains(".Sh EXIT STATUS")
+}

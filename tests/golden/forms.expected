@@ -1,0 +1,2 @@
+<html><head></head><body><form action="/x"><input type="text" name="q" value="hi"><input type="hidden" name="h"><select><option>a</option><option selected="">b</option></select><textarea>t</textarea><button>go</button></form>
+</body></html>

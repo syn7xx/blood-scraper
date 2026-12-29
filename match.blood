@@ -1,0 +1,373 @@
+namespace scraper.match
+
+/// True when `node` (an element) matches any selector in `sel`, as the CLI
+/// scans the whole tree: `:scope` is unbound (it matches the document's root
+/// element only).
+pub fn matches(d: scraper.tree.Doc, node: u64, sel: scraper.css.Selector) -> bool {
+    for cx in sel.groups {
+        if match_complex(d, node, cx, scraper.tree.NIL) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `node` matches `sel` with `:scope` bound to `scope`.
+pub fn matches_scoped(d: scraper.tree.Doc, node: u64, sel: scraper.css.Selector, scope: u64) -> bool {
+    for cx in sel.groups {
+        if match_complex(d, node, cx, scope) {
+            return true
+        }
+    }
+    false
+}
+
+/// Matches a complex selector ending at `node`. `scope` binds `:scope`.
+pub fn match_complex(d: scraper.tree.Doc, node: u64, cx: scraper.css.Complex, scope: u64) -> bool {
+    if cx.parts.len() == 0 {
+        return false
+    }
+    match_from(d, node, cx, cx.parts.len() - 1, scope)
+}
+
+/// Matches `cx.parts[0..=idx]` with the rightmost compound anchored at `node`.
+priv fn match_from(d: scraper.tree.Doc, node: u64, cx: scraper.css.Complex, idx: u64, scope: u64) -> bool {
+    if !match_compound(d, node, cx.parts[idx], scope) {
+        return false
+    }
+    if idx == 0 {
+        return true
+    }
+    let comb = cx.combs[idx - 1]
+    match comb {
+        .Descendant => {
+            // Walk element ancestors only; stop at a non-element parent (a
+            // `<template>`'s contents sit under a `.Fragment`, so traversal
+            // does not cross the template boundary — the HTML spec behaviour).
+            let cur = scraper.tree.parent_element(d, node)
+            while cur != scraper.tree.NIL {
+                if match_from(d, cur, cx, idx - 1, scope) {
+                    return true
+                }
+                cur = scraper.tree.parent_element(d, cur)
+            }
+            false
+        }
+        .Child => {
+            let parent = scraper.tree.parent_element(d, node)
+            if parent == scraper.tree.NIL {
+                return false
+            }
+            match_from(d, parent, cx, idx - 1, scope)
+        }
+        .NextSibling => {
+            let prev = scraper.tree.prev_element(d, node)
+            if prev == scraper.tree.NIL {
+                return false
+            }
+            match_from(d, prev, cx, idx - 1, scope)
+        }
+        .LaterSibling => {
+            let cur = scraper.tree.prev_element(d, node)
+            while cur != scraper.tree.NIL {
+                if match_from(d, cur, cx, idx - 1, scope) {
+                    return true
+                }
+                cur = scraper.tree.prev_element(d, cur)
+            }
+            false
+        }
+    }
+}
+
+pub fn match_compound(d: scraper.tree.Doc, node: u64, cp: scraper.css.Compound, scope: u64) -> bool {
+    if !(d.nodes[node].kind is .Element) {
+        return false
+    }
+    if cp.tag.len() > 0 && !scraper.textcase.eq_ci(d.nodes[node].name, cp.tag) {
+        return false
+    }
+    for s in cp.simples {
+        if !match_simple(d, node, s, cp.tag, scope) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_simple(d: scraper.tree.Doc, node: u64, s: scraper.css.Simple, tag: str, scope: u64) -> bool {
+    match s {
+        .Id { value } => {
+            let id = scraper.tree.attr_value(d, node, "id") ?? ""
+            id == value
+        }
+        .Class { value } => {
+            for cls in scraper.tree.classes(d, node) {
+                if cls == value {
+                    return true
+                }
+            }
+            false
+        }
+        .Attr { sel } => match_attr(d, node, sel)
+        .Pseudo { p } => match_pseudo(d, node, p, tag, scope)
+    }
+}
+
+fn match_attr(d: scraper.tree.Doc, node: u64, sel: scraper.css.AttrSel) -> bool {
+    // On HTML elements the attribute name is matched ASCII case-insensitively
+    // (scraper lowers it via `select_name`); on foreign elements it is exact.
+    let lookup = if d.nodes[node].ns == 0 { scraper.textcase.lower(sel.name) } else { sel.name.clone() }
+    let raw = scraper.tree.attr_value(d, node, lookup)
+    if raw is .None {
+        return false
+    }
+    let value = raw ?? ""
+    if sel.op is .Exists {
+        return true
+    }
+    // An explicit `i` flag forces ASCII folding, `s` forces case sensitivity;
+    // with no flag, only the WHATWG's case-insensitive attribute names fold,
+    // and only on HTML-namespace elements.
+    let ci = match sel.flag {
+        .Insensitive => true
+        .Sensitive => false
+        .None => scraper.consts.is_ci_attr(lookup) && d.nodes[node].ns == 0
+    }
+    let a = if ci { scraper.textcase.lower(value) } else { value.clone() }
+    let b = if ci { scraper.textcase.lower(sel.value) } else { sel.value.clone() }
+    match sel.op {
+        .Exists => true
+        .Equal => a == b
+        .Includes => {
+            if b.len() == 0 {
+                return false
+            }
+            for part in scraper.tree.split_ascii_ws(a) {
+                if part == b {
+                    return true
+                }
+            }
+            false
+        }
+        .DashMatch => {
+            if a == b {
+                return true
+            }
+            if a.len() > b.len() && a[0..b.len()] == b && a.byte(b.len()) == '-' {
+                return true
+            }
+            false
+        }
+        .Prefix => b.len() > 0 && a.len() >= b.len() && a[0..b.len()] == b
+        .Suffix => b.len() > 0 && a.len() >= b.len() && a[a.len() - b.len()..] == b
+        .Substring => b.len() > 0 && contains(a, b)
+    }
+}
+
+/// Plain substring search over a `str` (byte-wise on ASCII-escaped text).
+pub fn contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let i = 0
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn match_pseudo(d: scraper.tree.Doc, node: u64, p: scraper.css.Pseudo, tag: str, scope: u64) -> bool {
+    match p {
+        .FirstChild => scraper.tree.prev_element(d, node) == scraper.tree.NIL
+        .LastChild => scraper.tree.next_element(d, node) == scraper.tree.NIL
+        .OnlyChild => scraper.tree.element_count(d, node) == 1
+        .NthChild { a: a, b: b } => nth_matches(a, b, scraper.tree.element_index(d, node))
+        .NthLastChild { a: a, b: b } => {
+            let total = scraper.tree.element_count(d, node)
+            nth_matches(a, b, total - scraper.tree.element_index(d, node) + 1)
+        }
+        .FirstOfType => scraper.tree.type_index(d, node) == 1
+        .LastOfType => scraper.tree.type_index(d, node) == scraper.tree.type_count(d, node)
+        .OnlyOfType => scraper.tree.type_count(d, node) == 1
+        .NthOfType { a: a, b: b } => nth_matches(a, b, scraper.tree.type_index(d, node))
+        .NthLastOfType { a: a, b: b } => {
+            let total = scraper.tree.type_count(d, node)
+            nth_matches(a, b, total - scraper.tree.type_index(d, node) + 1)
+        }
+        .Empty => scraper.tree.is_empty_element(d, node)
+        .Root => {
+            let parent = d.nodes[node].parent
+            parent != scraper.tree.NIL && d.nodes[parent].kind is .Doc
+        }
+        .Scope => scope_matches(d, node, scope)
+        .Not { list } => !matches_list(d, node, list, scope)
+        .Is { list } => matches_list(d, node, list, scope)
+        .Where { list } => matches_list(d, node, list, scope)
+        .Has { comb: comb, list: list } => has_match(d, node, comb, list, scope)
+    }
+}
+
+/// `:scope` with a scope element binds to it; without one (the CLI's whole-tree
+/// scan) it is the document's root element, which no fragment element has.
+fn scope_matches(d: scraper.tree.Doc, node: u64, scope: u64) -> bool {
+    if scope != scraper.tree.NIL {
+        return node == scope
+    }
+    let parent = d.nodes[node].parent
+    parent != scraper.tree.NIL && d.nodes[parent].kind is .Doc
+}
+
+fn matches_list(d: scraper.tree.Doc, node: u64, list: Vec<scraper.css.Complex>, scope: u64) -> bool {
+    for cx in list {
+        if match_complex(d, node, cx, scope) {
+            return true
+        }
+    }
+    false
+}
+
+/// `:has(..)`: true when a relative match exists from `node`. Traversal descends
+/// element children only (`first_element_child`/`next_sibling_element`),
+/// so a `<template>`'s contents (under a non-element `.Fragment`) are not
+/// reachable — matching the reference.
+fn has_match(d: scraper.tree.Doc, node: u64, comb: scraper.css.Comb, list: Vec<scraper.css.Complex>, scope: u64) -> bool {
+    match comb {
+        .Descendant => {
+            let c = scraper.tree.first_element_child(d, node)
+            while c != scraper.tree.NIL {
+                if matches_list(d, c, list, scope) {
+                    return true
+                }
+                if has_match_desc(d, c, list, scope) {
+                    return true
+                }
+                c = scraper.tree.next_element(d, c)
+            }
+            false
+        }
+        .Child => {
+            let c = scraper.tree.first_element_child(d, node)
+            while c != scraper.tree.NIL {
+                if matches_list(d, c, list, scope) {
+                    return true
+                }
+                c = scraper.tree.next_element(d, c)
+            }
+            false
+        }
+        .NextSibling => {
+            let n = scraper.tree.next_element(d, node)
+            n != scraper.tree.NIL && matches_list(d, n, list, scope)
+        }
+        .LaterSibling => {
+            let cur = scraper.tree.next_element(d, node)
+            while cur != scraper.tree.NIL {
+                if matches_list(d, cur, list, scope) {
+                    return true
+                }
+                cur = scraper.tree.next_element(d, cur)
+            }
+            false
+        }
+    }
+}
+
+priv fn has_match_desc(d: scraper.tree.Doc, node: u64, list: Vec<scraper.css.Complex>, scope: u64) -> bool {
+    let c = scraper.tree.first_element_child(d, node)
+    while c != scraper.tree.NIL {
+        if matches_list(d, c, list, scope) {
+            return true
+        }
+        if has_match_desc(d, c, list, scope) {
+            return true
+        }
+        c = scraper.tree.next_element(d, c)
+    }
+    false
+}
+
+/// The `an+b` test for `:nth-*`, using the 1-based `index`.
+pub fn nth_matches(a: i64, b: i64, index: u64) -> bool {
+    let n = index.to_i64()
+    if a == 0 {
+        return n == b
+    }
+    let diff = n - b
+    if a > 0 {
+        return diff >= 0 && diff % a == 0
+    }
+    diff <= 0 && diff % a == 0
+}
+
+test "nth math" {
+    assert nth_matches(2, 1, 1)
+    assert nth_matches(2, 1, 3)
+    assert !nth_matches(2, 1, 2)
+    assert nth_matches(0, 3, 3)
+    assert !nth_matches(0, 3, 4)
+    assert nth_matches(-1, 3, 1)
+    assert nth_matches(-1, 3, 3)
+    assert !nth_matches(-1, 3, 4)
+}
+
+test "s flag makes attribute matching case-sensitive" {
+    // Two inputs, one with type=TEXT and one with type=text.
+    let h = scraper.html.parse_fragment("<input type=TEXT><input type=text>")
+    let sel_s = (scraper.css.parse("[type=text s]") catch { scraper.css.Invalid { .. } => scraper.css.empty_selector() })
+    let n_s = count_matches(h.doc, sel_s)
+    assert n_s == 1
+    let sel_plain = (scraper.css.parse("[type=text]") catch { scraper.css.Invalid { .. } => scraper.css.empty_selector() })
+    assert count_matches(h.doc, sel_plain) == 2
+    let sel_i = (scraper.css.parse("[type=text i]") catch { scraper.css.Invalid { .. } => scraper.css.empty_selector() })
+    assert count_matches(h.doc, sel_i) == 2
+}
+
+priv fn count_matches(d: scraper.tree.Doc, sel: scraper.css.Selector) -> u64 {
+    let n: u64 = 0
+    let i = 0
+    while i < d.nodes.len() {
+        if d.nodes[i].kind is .Element && d.nodes[i].parent != scraper.tree.NIL && matches(d, i, sel) {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn count_for(html: str, selector: str) -> u64 {
+    let h = scraper.html.parse_fragment(html)
+    let sel = (scraper.css.parse(selector) catch { scraper.css.Invalid { .. } => scraper.css.empty_selector() })
+    count_matches(h.doc, sel)
+}
+
+test "template contents are not reachable by combinators or :has" {
+    // A `<template>`'s children live under a `.Fragment`, so descendant/child
+    // combinators and `:has()` do not cross the template boundary (matching the
+    // reference), while the inner elements still match as subjects.
+    let h1 = "<template><div><p>x</p></div></template>"
+    assert count_for(h1, "div") == 1
+    assert count_for(h1, "p") == 1
+    assert count_for(h1, "div > p") == 1
+    assert count_for(h1, "template") == 1
+    assert count_for(h1, "template > div") == 0
+    assert count_for(h1, "template div") == 0
+    assert count_for(h1, "template div p") == 0
+    assert count_for(h1, "template *") == 0
+    assert count_for(h1, "html template div") == 0
+    // `:has` descends element children only, so the template has none.
+    assert count_for(h1, "template:has(div)") == 0
+    let h2 = "<div><template><span>s</span></template></div>"
+    assert count_for(h2, "div > template") == 1
+    assert count_for(h2, "template > span") == 0
+    assert count_for(h2, "template span") == 0
+    assert count_for(h2, "div span") == 0
+    assert count_for(h2, "span") == 1
+    assert count_for(h2, "div") == 1
+}

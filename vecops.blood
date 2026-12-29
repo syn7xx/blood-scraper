@@ -1,0 +1,61 @@
+namespace scraper.vecops
+
+/// Removes the element at `i`, shifting the rest down. Out-of-range is a no-op.
+pub fn remove_at<T: std.Clone>(mut v: Vec<T>, i: u64) {
+    let n = v.len()
+    if i >= n {
+        return
+    }
+    let k = i
+    while k + 1 < n {
+        let nxt = v[k + 1].clone()
+        v[k] = nxt
+        k += 1
+    }
+    v.truncate(n - 1)
+}
+
+/// Inserts `x` at `i`, shifting the tail up. `i` past the end appends.
+pub fn insert_at<T: std.Clone>(mut v: Vec<T>, i: u64, x: T) {
+    v.push(x.clone())
+    let n = v.len()
+    let k = n - 1
+    while k > i {
+        let prev = v[k - 1].clone()
+        v[k] = prev
+        k -= 1
+    }
+    if i < n {
+        v[i] = x.clone()
+    }
+}
+
+test "remove shifts down" {
+    let v: Vec<u64> = [1, 2, 3, 4]
+    remove_at(mut v, 1)
+    assert v.len() == 3
+    assert v[0] == 1 && v[1] == 3 && v[2] == 4
+    remove_at(mut v, 9)
+    assert v.len() == 3
+    remove_at(mut v, 2)
+    assert v.len() == 2 && v[1] == 3
+}
+
+test "insert shifts up" {
+    let v: Vec<u64> = [1, 4]
+    insert_at(mut v, 1, 2)
+    assert v.len() == 3
+    assert v[0] == 1 && v[1] == 2 && v[2] == 4
+    insert_at(mut v, 0, 0)
+    assert v[0] == 0 && v.len() == 4
+    insert_at(mut v, 4, 9)
+    assert v[4] == 9 && v.len() == 5
+}
+
+test "strings survive moves" {
+    let v: Vec<str> = ["a", "c"]
+    insert_at(mut v, 1, "b")
+    assert std.text.join(v, "") == "abc"
+    remove_at(mut v, 0)
+    assert v[0] == "b" && v[1] == "c"
+}

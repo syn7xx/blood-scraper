@@ -1,0 +1,248 @@
+namespace scraper.consts
+
+/// Elements that never have children or an end tag.
+pub const VOID: [str; 18] = [
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr",
+    "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr",
+]
+
+/// Elements whose content is raw text; the value names the tokenizer mode.
+pub const RAW_TEXT: [str; 6] = [
+    "script", "style", "xmp", "iframe", "noembed", "noframes",
+]
+
+/// Elements whose content is RCDATA (entities decode, tags do not).
+pub const RCDATA: [str; 2] = ["title", "textarea"]
+
+/// Names that implicitly close an open `<p>`.
+pub const CLOSES_P: [str; 31] = [
+    "address", "article", "aside", "blockquote", "details", "div", "dl",
+    "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol",
+    "p", "pre", "section", "table", "ul", "li",
+]
+
+/// Permanent head children, which move `<title>`/`<meta>` there.
+pub const HEAD_ONLY: [str; 10] = [
+    "base", "basefont", "bgsound", "link", "meta", "noframes", "script",
+    "style", "template", "title",
+]
+
+/// Inline formatting elements, tracked by the adoption agency.
+pub const FORMATTING: [str; 14] = [
+    "a", "b", "big", "code", "em", "font", "i", "s", "small", "strike",
+    "strong", "tt", "u", "nobr",
+]
+
+/// Scope boundaries for the default `in_scope` checks. These match in the
+/// HTML namespace only; the SVG/MathML integration points are checked
+/// separately (see `builder.scope_boundary`). `select` is intentionally absent:
+/// The HTML default scope has no `select`.
+pub const DEFAULT_SCOPE: [str; 9] = [
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
+]
+
+/// Boundaries that stop a `</p>` search (HTML "button scope" adds `button`).
+pub const BUTTON_SCOPE: [str; 10] = [
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "button",
+]
+
+/// Elements that force table-structure insertion modes.
+pub const TABLE_SECTIONS: [str; 3] = ["tbody", "thead", "tfoot"]
+
+/// Elements that close open table structure.
+pub const TABLE_CLOSERS: [str; 5] = ["table", "tbody", "thead", "tfoot", "tr"]
+
+/// Elements that imply a `<tr>` inside a table section.
+pub const CELLS: [str; 3] = ["td", "th", "caption"]
+
+/// Elements allowed directly in `<head>` after the body starts.
+pub const HEAD_META: [str; 5] = ["meta", "link", "title", "style", "script"]
+
+/// SVG tag names whose camelCase spelling HTML parsing restores.
+pub const SVG_TAG_FROM: [str; 36] = [
+    "altglyph", "altglyphdef", "altglyphitem", "animatecolor", "animatemotion",
+    "animatetransform", "clippath", "feblend", "fecolormatrix",
+    "fecomponenttransfer", "fecomposite", "feconvolvematrix",
+    "fediffuselighting", "fedisplacementmap", "fedistantlight", "fedropshadow",
+    "feflood", "fefunca", "fefuncb", "fefuncg", "fefuncr", "fegaussianblur",
+    "feimage", "femerge", "femergenode", "femorphology", "feoffset",
+    "fepointlight", "fespecularlighting", "fespotlight", "fetile",
+    "feturbulence", "foreignobject", "glyphref", "lineargradient",
+    "radialgradient",
+]
+
+pub const SVG_TAG_TO: [str; 36] = [
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion",
+    "animateTransform", "clipPath", "feBlend", "feColorMatrix",
+    "feComponentTransfer", "feComposite", "feConvolveMatrix",
+    "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow",
+    "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur",
+    "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset",
+    "fePointLight", "feSpecularLighting", "feSpotLight", "feTile",
+    "feTurbulence", "foreignObject", "glyphRef", "linearGradient",
+    "radialGradient",
+]
+
+/// Extra SVG name the table above does not cover: `<textPath>`.
+pub const SVG_EXTRA_FROM: [str; 1] = ["textpath"]
+pub const SVG_EXTRA_TO: [str; 1] = ["textPath"]
+
+/// SVG attribute names whose camelCase spelling HTML parsing restores.
+pub const SVG_ATTR_FROM: [str; 59] = [
+    "attributename", "attributetype", "basefrequency", "baseprofile", "calcmode",
+    "clippathunits", "diffuseconstant", "edgemode", "filterunits", "glyphref",
+    "gradienttransform", "gradientunits", "kernelmatrix", "kernelunitlength",
+    "keypoints", "keysplines", "keytimes", "lengthadjust", "limitingconeangle",
+    "markerheight", "markerunits", "markerwidth", "maskcontentunits",
+    "maskunits", "numoctaves", "pathlength", "patterncontentunits",
+    "patterntransform", "patternunits", "pointsatx", "pointsaty", "pointsatz",
+    "preservealpha", "preserveaspectratio", "primitiveunits", "refx", "refy",
+    "repeatcount", "repeatdur", "requiredextensions", "requiredfeatures",
+    "specularconstant", "specularexponent", "spreadmethod", "startoffset",
+    "stddeviation", "stitchtiles", "surfacescale", "systemlanguage",
+    "tablevalues", "targetx", "targety", "textlength", "viewbox", "viewtarget",
+    "xchannelselector", "ychannelselector", "zoomandpan", "definitionurl",
+]
+
+pub const SVG_ATTR_TO: [str; 59] = [
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode",
+    "clipPathUnits", "diffuseConstant", "edgeMode", "filterUnits", "glyphRef",
+    "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength",
+    "keyPoints", "keySplines", "keyTimes", "lengthAdjust", "limitingConeAngle",
+    "markerHeight", "markerUnits", "markerWidth", "maskContentUnits",
+    "maskUnits", "numOctaves", "pathLength", "patternContentUnits",
+    "patternTransform", "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ",
+    "preserveAlpha", "preserveAspectRatio", "primitiveUnits", "refX", "refY",
+    "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures",
+    "specularConstant", "specularExponent", "spreadMethod", "startOffset",
+    "stdDeviation", "stitchTiles", "surfaceScale", "systemLanguage",
+    "tableValues", "targetX", "targetY", "textLength", "viewBox", "viewTarget",
+    "xChannelSelector", "yChannelSelector", "zoomAndPan", "definitionURL",
+]
+
+pub fn in_list(list: [str], s: str) -> bool {
+    for x in list {
+        if x == s {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_void(name: str) -> bool { in_list(VOID, name) }
+
+pub fn is_raw_text(name: str) -> bool { in_list(RAW_TEXT, name) }
+
+pub fn is_rcdata(name: str) -> bool { in_list(RCDATA, name) }
+
+pub fn closes_p(name: str) -> bool { in_list(CLOSES_P, name) }
+
+pub fn is_head_only(name: str) -> bool { in_list(HEAD_ONLY, name) }
+
+pub fn is_formatting(name: str) -> bool { in_list(FORMATTING, name) }
+
+pub fn is_default_scope_boundary(name: str) -> bool { in_list(DEFAULT_SCOPE, name) }
+
+pub fn is_table_section(name: str) -> bool { in_list(TABLE_SECTIONS, name) }
+
+pub fn is_table_closer(name: str) -> bool { in_list(TABLE_CLOSERS, name) }
+
+pub fn is_cell(name: str) -> bool { in_list(CELLS, name) }
+
+pub fn svg_tag(name: str) -> Option<str> {
+    for i in 0..SVG_TAG_FROM.len() {
+        if SVG_TAG_FROM[i] == name {
+            return .Some(SVG_TAG_TO[i].clone())
+        }
+    }
+    for i in 0..SVG_EXTRA_FROM.len() {
+        if SVG_EXTRA_FROM[i] == name {
+            return .Some(SVG_EXTRA_TO[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn svg_attr(name: str) -> Option<str> {
+    for i in 0..SVG_ATTR_FROM.len() {
+        if SVG_ATTR_FROM[i] == name {
+            return .Some(SVG_ATTR_TO[i].clone())
+        }
+    }
+    .None
+}
+
+/// Foreign-content attribute namespace fixups, in the same shape.
+pub fn foreign_attr(name: str) -> Option<str> {
+    match name {
+        "xlink:actuate" => .Some("xlink:actuate")
+        "xlink:arcrole" => .Some("xlink:arcrole")
+        "xlink:href" => .Some("xlink:href")
+        "xlink:role" => .Some("xlink:role")
+        "xlink:show" => .Some("xlink:show")
+        "xlink:title" => .Some("xlink:title")
+        "xlink:type" => .Some("xlink:type")
+        "xml:lang" => .Some("xml:lang")
+        "xml:space" => .Some("xml:space")
+        "xmlns" => .Some("xmlns")
+        "xmlns:xlink" => .Some("xmlns:xlink")
+        _ => .None
+    }
+}
+
+test "list membership" {
+    assert is_void("br")
+    assert is_void("img")
+    assert !is_void("div")
+    assert is_raw_text("script")
+    assert is_rcdata("title")
+    assert closes_p("div")
+    assert !closes_p("span")
+    assert is_head_only("meta")
+    assert is_formatting("b")
+    assert is_default_scope_boundary("table")
+    assert is_table_section("tbody")
+    assert is_cell("td")
+    assert in_list([], "x") == false
+}
+
+test "svg name tables stay parallel" {
+    assert SVG_TAG_FROM.len() == SVG_TAG_TO.len()
+    assert SVG_ATTR_FROM.len() == SVG_ATTR_TO.len()
+    assert svg_tag("lineargradient") == .Some("linearGradient")
+    assert svg_tag("textpath") == .Some("textPath")
+    assert svg_tag("div").is_none()
+    assert svg_attr("viewbox") == .Some("viewBox")
+    assert svg_attr("nope").is_none()
+    assert foreign_attr("xlink:href") == .Some("xlink:href")
+    assert foreign_attr("href").is_none()
+}
+
+/// HTML attributes whose values selectors compare ASCII case-insensitively
+/// (the WHATWG "case-insensitive attribute selectors" list).
+pub const CI_ATTRS: [str; 46] = [
+    "accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset",
+    "checked", "clear", "codetype", "color", "compact", "declare", "defer",
+    "dir", "direction", "disabled", "enctype", "face", "frame", "hreflang",
+    "http-equiv", "lang", "language", "link", "media", "method", "multiple",
+    "nohref", "noresize", "noshade", "nowrap", "readonly", "rel", "rev",
+    "rules", "scope", "scrolling", "selected", "shape", "target", "text",
+    "type", "valign", "valuetype", "vlink",
+]
+
+pub fn is_ci_attr(name: str) -> bool { in_list(CI_ATTRS, name) }
+
+test "case-insensitive attribute list" {
+    assert is_ci_attr("type")
+    assert is_ci_attr("lang")
+    assert !is_ci_attr("href")
+    assert !is_ci_attr("id")
+    assert !is_ci_attr("class")
+}
+
+test "select is not a default-scope boundary" {
+    assert !is_default_scope_boundary("select")
+    assert is_default_scope_boundary("table")
+    assert DEFAULT_SCOPE.len() == 9
+}

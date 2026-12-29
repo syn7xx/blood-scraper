@@ -1,0 +1,1277 @@
+namespace scraper.builder
+
+/// Insertion modes from the HTML tree-construction algorithm.
+@derive(Copy, Eq)
+pub enum Mode {
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    AfterHead
+    InBody
+    Text
+    InTable
+    InTableText
+    InCaption
+    InColumnGroup
+    InTableBody
+    InRow
+    InCell
+    InSelect
+    InSelectInTable
+    InTemplate
+    InFrameset
+    AfterFrameset
+    AfterAfterFrameset
+    AfterBody
+    AfterAfterBody
+}
+
+/// One entry of the list of active formatting elements.
+@derive(Copy)
+pub enum Fmt {
+    Marker
+    Node { id: u64 }
+}
+
+/// The tree constructor: open-element stack, active formatting elements and
+/// the current insertion mode.
+pub struct Builder {
+    pub doc: scraper.tree.Doc
+    pub tok: scraper.tokenizer.Tokenizer
+    pub mode: Mode
+    pub saved_mode: Mode
+    pub stack: Vec<u64>
+    pub fmt: Vec<Fmt>
+    pub fragment: bool
+    pub head: u64
+    pub form: u64
+    pub frameset_ok: bool
+    pub foster: bool
+    pub skip_lf: bool
+    /// Tokens produced by `SplitWhitespace`, processed before the tokenizer.
+    pub pending: Vec<scraper.tokenizer.Token>
+    /// Set when a foreign-content rule re-runs a token in the current
+    /// insertion mode: the next `step` skips the foreign-content check, like
+    /// the spec calling the insertion-mode step for `(mode, token)` directly.
+    pub bypass_foreign: bool
+    /// True until a well-formed HTML doctype is seen; quirks mode changes a
+    /// few rules (notably `<table>` closing an open `<p>`).
+    pub quirks: bool
+    /// Buffered table text (the `InTableText` mode).
+    pub pending_table_text: Vec<scraper.tokenizer.Token>
+    /// The stack of template insertion modes (the spec's template modes).
+    /// `reset_mode` returns its top when it walks up to a `template` element.
+    pub template_modes: Vec<Mode>
+}
+
+pub fn start(document: str, fragment: bool) -> Builder {
+    let doc = if fragment { scraper.tree.new_fragment() } else { scraper.tree.new_document() }
+    let b = Builder {
+        doc: doc
+        tok: scraper.tokenizer.new(document.clone())
+        mode: if fragment { .InBody } else { .Initial }
+        saved_mode: .Initial
+        stack: []
+        fmt: []
+        fragment: fragment
+        head: scraper.tree.NIL
+        form: scraper.tree.NIL
+        frameset_ok: true
+        foster: false
+        skip_lf: false
+        pending: []
+        bypass_foreign: false
+        // A fragment skips the doctype rules, so it is always standards mode.
+        quirks: !fragment
+        pending_table_text: []
+        template_modes: []
+    }
+    if fragment {
+        let html = scraper.tree.create(mut b.doc, .Element, b.doc.root)
+        scraper.tree.set_name(mut b.doc, html, "html")
+        b.stack.push(html)
+    }
+    b
+}
+
+/// Inserts an element with an explicit namespace and pushes it.
+pub fn insert_foreign(mut b: Builder, name: str, attrs: Vec<scraper.tree.Attr>, ns: u8, push_it: bool) -> u64 {
+    let (parent, before) = insertion_parent(b)
+    let id = create_element(mut b, parent, before, name, attrs, ns)
+    if push_it {
+        b.stack.push(id)
+    }
+    id
+}
+
+pub fn current(b: Builder) -> u64 {
+    if b.stack.len() == 0 {
+        return scraper.tree.NIL
+    }
+    b.stack[b.stack.len() - 1]
+}
+
+pub fn current_name(b: Builder) -> str {
+    let c = current(b)
+    if c == scraper.tree.NIL {
+        return ""
+    }
+    b.doc.nodes[c].name.clone()
+}
+
+priv fn name_at(b: Builder, i: u64) -> str {
+    b.doc.nodes[i].name.clone()
+}
+
+/// Index in the stack of the topmost element named `tag`, or NIL.
+pub fn stack_index(b: Builder, tag: str) -> u64 {
+    if b.stack.len() == 0 {
+        return scraper.tree.NIL
+    }
+    let i = b.stack.len() - 1
+    loop {
+        if b.doc.nodes[b.stack[i]].name == tag {
+            return i
+        }
+        if i == 0 {
+            return scraper.tree.NIL
+        }
+        i -= 1
+    }
+}
+
+/// True when `node` is a default-scope boundary: an HTML element in
+/// `DEFAULT_SCOPE`, an SVG HTML integration point (`foreignObject`, `desc`,
+/// `title`), or a MathML text integration point (`mi`, `mo`, `mn`, `ms`,
+/// `mtext`). Foreign elements merely *named* like an HTML boundary (an SVG
+/// `<td>`, say) are not boundaries.
+pub fn is_scope_boundary(b: Builder, node: u64) -> bool {
+    let ns = b.doc.nodes[node].ns
+    let name = b.doc.nodes[node].name.clone()
+    if ns == 0 {
+        return scraper.consts.is_default_scope_boundary(name)
+    }
+    if ns == 1 {
+        return name == "foreignObject" || name == "desc" || name == "title"
+    }
+    name == "mi" || name == "mo" || name == "mn" || name == "ms" || name == "mtext"
+}
+
+/// Topmost element named `tag` (HTML namespace only) before any `boundary`
+/// element, or NIL. Used for the table scope (`["html", "table"]`).
+pub fn in_scope(b: Builder, tag: str, boundary: [str]) -> bool {
+    if b.stack.len() == 0 {
+        return false
+    }
+    let i = b.stack.len() - 1
+    loop {
+        let node = b.stack[i]
+        if b.doc.nodes[node].ns == 0 && b.doc.nodes[node].name == tag {
+            return true
+        }
+        if b.doc.nodes[node].ns == 0 && scraper.consts.in_list(boundary, b.doc.nodes[node].name) {
+            return false
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+/// True when the element `id` is on the stack above the nearest default
+/// scope boundary.
+pub fn node_in_default_scope(b: Builder, id: u64) -> bool {
+    if b.stack.len() == 0 {
+        return false
+    }
+    let i = b.stack.len() - 1
+    loop {
+        if b.stack[i] == id {
+            return true
+        }
+        if is_scope_boundary(b, b.stack[i]) {
+            return false
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+pub fn in_default_scope(b: Builder, tag: str) -> bool {
+    if b.stack.len() == 0 {
+        return false
+    }
+    let i = b.stack.len() - 1
+    loop {
+        let node = b.stack[i]
+        if b.doc.nodes[node].ns == 0 && b.doc.nodes[node].name == tag {
+            return true
+        }
+        if is_scope_boundary(b, node) {
+            return false
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+pub fn in_button_scope(b: Builder, tag: str) -> bool {
+    if b.stack.len() == 0 {
+        return false
+    }
+    let i = b.stack.len() - 1
+    loop {
+        let node = b.stack[i]
+        if b.doc.nodes[node].ns == 0 && b.doc.nodes[node].name == tag {
+            return true
+        }
+        if is_scope_boundary(b, node) {
+            return false
+        }
+        if b.doc.nodes[node].ns == 0 && b.doc.nodes[node].name == "button" {
+            return false
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+pub fn in_list_scope(b: Builder, tag: str) -> bool {
+    // HTML's `list item scope` is the default scope plus `ol`/`ul`.
+    if b.stack.len() == 0 {
+        return false
+    }
+    let i = b.stack.len() - 1
+    loop {
+        let node = b.stack[i]
+        let name = b.doc.nodes[node].name.clone()
+        if b.doc.nodes[node].ns == 0 && name == tag {
+            return true
+        }
+        if is_scope_boundary(b, node) {
+            return false
+        }
+        if b.doc.nodes[node].ns == 0 && (name == "ol" || name == "ul") {
+            return false
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+pub fn in_table_scope(b: Builder, tag: str) -> bool {
+    // The HTML table scope is `html`, `table`, `template`.
+    in_scope(b, tag, ["html", "table", "template"])
+}
+
+/// The `select` scope: `select` is in scope when it is reached before any
+/// element that is not an HTML `optgroup`/`option` (the HTML
+/// `select_scope = full_set - optgroup option`).
+pub fn in_select_scope(b: Builder) -> bool {
+    if b.stack.len() == 0 {
+        return false
+    }
+    let i = b.stack.len() - 1
+    loop {
+        let node = b.stack[i]
+        let ns = b.doc.nodes[node].ns
+        let name = b.doc.nodes[node].name.clone()
+        if ns == 0 && name == "select" {
+            return true
+        }
+        let pass = ns == 0 && (name == "optgroup" || name == "option")
+        if !pass {
+            return false
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+/// True when any element from `names` is in the default scope.
+pub fn any_in_scope(b: Builder, names: [str]) -> bool {
+    for name in names {
+        if in_default_scope(b, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pops elements until `tag` inclusive has been removed.
+/// Pops elements until one whose name is in `tags` has been removed.
+pub fn pop_until_any(mut b: Builder, tags: [str]) {
+    loop {
+        if b.stack.len() <= 1 {
+            return
+        }
+        let c = current(b)
+        if c == scraper.tree.NIL {
+            return
+        }
+        let _dropped = b.stack.pop() ?? 0
+        if scraper.consts.in_list(tags, b.doc.nodes[c].name) {
+            return
+        }
+    }
+}
+
+pub fn pop_until(mut b: Builder, tag: str) {
+    loop {
+        if b.stack.len() <= 1 {
+            return
+        }
+        let c = current(b)
+        if c == scraper.tree.NIL {
+            return
+        }
+        let _dropped = b.stack.pop() ?? 0
+        if b.doc.nodes[c].name == tag {
+            return
+        }
+    }
+}
+
+pub fn pop(mut b: Builder) {
+    if b.stack.len() == 0 {
+        return
+    }
+    let _dropped = b.stack.pop() ?? 0
+}
+
+pub fn push(mut b: Builder, id: u64) {
+    b.stack.push(id)
+}
+
+/// Pops implied end tags: `dd dt li optgroup option p rb rp rt rtc`, but not
+/// `except`.
+pub fn generate_implied(mut b: Builder, except: str) {
+    loop {
+        let c = current(b)
+        if c == scraper.tree.NIL {
+            return
+        }
+        let name = b.doc.nodes[c].name.clone()
+        if name == except {
+            return
+        }
+        let implied = match name {
+            "dd" => true
+            "dt" => true
+            "li" => true
+            "optgroup" => true
+            "option" => true
+            "p" => true
+            "rb" => true
+            "rp" => true
+            "rt" => true
+            "rtc" => true
+            _ => false
+        }
+        if !implied {
+            return
+        }
+        let _dropped = b.stack.pop() ?? 0
+    }
+}
+
+/// `special` elements, used by the `<li>`/`<dd>` search and the tree walkers.
+pub fn is_special(name: str) -> bool {
+    match name {
+        "address" => true
+        "applet" => true
+        "area" => true
+        "article" => true
+        "aside" => true
+        "base" => true
+        "basefont" => true
+        "bgsound" => true
+        "blockquote" => true
+        "body" => true
+        "br" => true
+        "button" => true
+        "caption" => true
+        "center" => true
+        "col" => true
+        "colgroup" => true
+        "dd" => true
+        "details" => true
+        "dir" => true
+        "div" => true
+        "dl" => true
+        "dt" => true
+        "embed" => true
+        "fieldset" => true
+        "figcaption" => true
+        "figure" => true
+        "footer" => true
+        "form" => true
+        "frame" => true
+        "frameset" => true
+        "h1" => true
+        "h2" => true
+        "h3" => true
+        "h4" => true
+        "h5" => true
+        "h6" => true
+        "head" => true
+        "header" => true
+        "hgroup" => true
+        "hr" => true
+        "html" => true
+        "iframe" => true
+        "img" => true
+        "input" => true
+        "keygen" => true
+        "li" => true
+        "link" => true
+        "listing" => true
+        "main" => true
+        "marquee" => true
+        "menu" => true
+        "meta" => true
+        "nav" => true
+        "noembed" => true
+        "noframes" => true
+        "noscript" => true
+        "object" => true
+        "ol" => true
+        "p" => true
+        "param" => true
+        "plaintext" => true
+        "pre" => true
+        "script" => true
+        "section" => true
+        "select" => true
+        "source" => true
+        "style" => true
+        "summary" => true
+        "table" => true
+        "tbody" => true
+        "td" => true
+        "template" => true
+        "textarea" => true
+        "tfoot" => true
+        "th" => true
+        "thead" => true
+        "title" => true
+        "tr" => true
+        "track" => true
+        "ul" => true
+        "wbr" => true
+        "xmp" => true
+        _ => false
+    }
+}
+
+/// True when the element `id` is `special` and in the HTML namespace. Foreign
+/// elements are never `special`: the tag set matches `expanded_name!(html ..)`.
+pub fn node_is_special(b: Builder, id: u64) -> bool {
+    b.doc.nodes[id].ns == 0 && is_special(b.doc.nodes[id].name.clone())
+}
+
+/// The node new content is appended to, honouring foster parenting and
+/// template contents.
+pub fn insertion_parent(b: Builder) -> (u64, u64) {
+    let c = current(b)
+    let in_table = b.foster && c != scraper.tree.NIL && (b.doc.nodes[c].name == "table"
+        || b.doc.nodes[c].name == "tbody" || b.doc.nodes[c].name == "tfoot"
+        || b.doc.nodes[c].name == "thead" || b.doc.nodes[c].name == "tr")
+    if !in_table {
+        return (content_target(b, c), scraper.tree.NIL)
+    }
+    // Foster parenting: walk up the open elements. A `template` reached before
+    // a `table` wins (content goes into the template's contents fragment); a
+    // `table` fosters before itself; neither falls back to `<html>`.
+    let t = b.stack.len()
+    while t > 0 {
+        t -= 1
+        let node = b.stack[t]
+        if b.doc.nodes[node].ns != 0 {
+            continue
+        }
+        let name = b.doc.nodes[node].name.clone()
+        if name == "template" {
+            return (content_target(b, node), scraper.tree.NIL)
+        }
+        if name == "table" {
+            let parent = b.doc.nodes[node].parent
+            if parent != scraper.tree.NIL {
+                return (parent, node)
+            }
+            if t > 0 {
+                return (b.stack[t - 1], scraper.tree.NIL)
+            }
+            return (b.stack[0], scraper.tree.NIL)
+        }
+    }
+    (b.stack[0], scraper.tree.NIL)
+}
+
+/// If `node` is an HTML `<template>` element, content is inserted into its
+/// single `.Fragment` child (the template contents); otherwise into the node.
+pub fn content_target(b: Builder, node: u64) -> u64 {
+    if node == scraper.tree.NIL {
+        return node
+    }
+    if b.doc.nodes[node].kind is .Element && b.doc.nodes[node].ns == 0 && b.doc.nodes[node].name == "template" {
+        let frag = template_contents(b, node)
+        if frag != scraper.tree.NIL {
+            return frag
+        }
+    }
+    node
+}
+
+/// Creates an element under the insertion point and pushes it. `ns` is the
+/// namespace (0=HTML, 1=SVG, 2=MathML); only an HTML `<template>` gets a
+/// contents fragment.
+pub fn insert_element(mut b: Builder, name: str, attrs: Vec<scraper.tree.Attr>) -> u64 {
+    let (parent, before) = insertion_parent(b)
+    let id = create_element(mut b, parent, before, name, attrs, 0)
+    b.stack.push(id)
+    id
+}
+
+/// Creates an element without pushing it on the open-element stack.
+pub fn create_element(mut b: Builder, parent: u64, before: u64, name: str, attrs: Vec<scraper.tree.Attr>, ns: u8) -> u64 {
+    let id = scraper.tree.create(mut b.doc, .Element, parent)
+    scraper.tree.set_name(mut b.doc, id, name)
+    scraper.tree.set_ns(mut b.doc, id, ns)
+    for a in attrs {
+        scraper.tree.add_attr(mut b.doc, id, a.name, a.value)
+    }
+    if before != scraper.tree.NIL {
+        scraper.tree.insert_before(mut b.doc, before, id)
+    }
+    // Only an HTML `<template>` gets a single `.Fragment` child that holds its
+    // contents, mirroring the spec's template-contents fragment (a foreign
+    // `<template>` under `<svg>`/`<math>` is an ordinary element with no
+    // fragment). Content inside the template is inserted under this fragment,
+    // so combinators and `:has` do not cross the (non-element) boundary.
+    if ns == 0 && name == "template" {
+        let _frag = scraper.tree.create(mut b.doc, .Fragment, id)
+    }
+    id
+}
+
+/// The `.Fragment` child of a `<template>` element (the spec's
+/// `get_template_contents`), or NIL if `id` is not a template.
+pub fn template_contents(b: Builder, id: u64) -> u64 {
+    let c = b.doc.nodes[id].first
+    if c != scraper.tree.NIL && b.doc.nodes[c].kind is .Fragment {
+        return c
+    }
+    scraper.tree.NIL
+}
+
+/// Inserts text at the insertion point, merging with a neighbouring text node.
+pub fn insert_text(mut b: Builder, text: str) {
+    if text.len() == 0 {
+        return
+    }
+    let (parent, before) = insertion_parent(b)
+    if before == scraper.tree.NIL {
+        scraper.tree.append_text(mut b.doc, parent, text)
+        return
+    }
+    // Foster-parented text goes right before the table.
+    let prev = scraper.tree.prev_sibling_node(b.doc, before)
+    if prev != scraper.tree.NIL && b.doc.nodes[prev].kind is .Text {
+        scraper.tree.push_text(mut b.doc, prev, text)
+        return
+    }
+    let id = scraper.tree.create(mut b.doc, .Text, parent)
+    scraper.tree.set_text(mut b.doc, id, text)
+    scraper.tree.insert_before(mut b.doc, before, id)
+}
+
+pub fn insert_comment(mut b: Builder, text: str) {
+    let (parent, before) = insertion_parent(b)
+    let id = scraper.tree.create(mut b.doc, .Comment, parent)
+    scraper.tree.set_text(mut b.doc, id, text)
+    if before != scraper.tree.NIL {
+        scraper.tree.insert_before(mut b.doc, before, id)
+    }
+}
+
+/// Reconstructs the active formatting elements, cloning them under `b`.
+pub fn reconstruct(mut b: Builder) {
+    // 1. Nothing to do when the list is empty or ends at a marker.
+    if b.fmt.len() == 0 {
+        return
+    }
+    match b.fmt[b.fmt.len() - 1] {
+        .Marker => return
+        .Node { id } => {
+            if on_stack(b, id) {
+                return
+            }
+        }
+    }
+    // 2. Walk back to the first entry that is a marker or still on the stack;
+    //    reconstruction starts at the entry right after it.
+    let start_at = 0
+    let i = b.fmt.len() - 1
+    loop {
+        match b.fmt[i] {
+            .Marker => {
+                start_at = i + 1
+                break
+            }
+            .Node { id } => {
+                if on_stack(b, id) {
+                    start_at = i + 1
+                    break
+                }
+            }
+        }
+        if i == 0 {
+            start_at = 0
+            break
+        }
+        i -= 1
+    }
+    // 3. Recreate each entry from `start_at` to the end under the current node.
+    let k = start_at
+    while k < b.fmt.len() {
+        match b.fmt[k] {
+            .Marker => {}
+            .Node { id } => {
+                let name = b.doc.nodes[id].name.clone()
+                let attrs = b.doc.nodes[id].attrs.clone()
+                let created = insert_element(mut b, name, attrs)
+                b.fmt[k] = .Node { id: created }
+            }
+        }
+        k += 1
+    }
+}
+
+pub fn on_stack(b: Builder, id: u64) -> bool {
+    for x in b.stack {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn push_fmt(mut b: Builder, id: u64) {
+    push_fmt_entry(mut b, .Node { id: id })
+}
+
+pub fn push_fmt_entry(mut b: Builder, entry: Fmt) {
+    // Noah's Ark: at most three equal entries between markers.
+    match entry {
+        .Marker => b.fmt.push(.Marker)
+        .Node { id } => {
+            b.fmt.push(.Node { id: id })
+            let same = 0
+            let i = 0
+            while i < b.fmt.len() {
+                match b.fmt[i] {
+                    .Node { id: other } => {
+                        if same_element(b, other, id) {
+                            same += 1u64
+                        }
+                    }
+                    .Marker => {}
+                }
+                i += 1
+            }
+            if same > 3 {
+                // Drop the earliest one.
+                let j = 0
+                let dropped = false
+                while j < b.fmt.len() && !dropped {
+                    match b.fmt[j] {
+                        .Node { id: other } => {
+                            if same_element(b, other, id) {
+                                scraper.vecops.remove_at(mut b.fmt, j)
+                                dropped = true
+                            }
+                        }
+                        .Marker => {}
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn same_element(b: Builder, a: u64, c: u64) -> bool {
+    if b.doc.nodes[a].name != b.doc.nodes[c].name {
+        return false
+    }
+    let aa = b.doc.nodes[a].attrs
+    let cc = b.doc.nodes[c].attrs
+    if aa.len() != cc.len() {
+        return false
+    }
+    for x in aa {
+        let found = false
+        for y in cc {
+            if y.name == x.name && y.value == x.value {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+pub fn clear_fmt_to_marker(mut b: Builder) {
+    if b.fmt.len() == 0 {
+        return
+    }
+    loop {
+        let last = b.fmt[b.fmt.len() - 1]
+        match last {
+            .Marker => {
+                let _dropped = b.fmt.pop() ?? .Marker
+                return
+            }
+            .Node { id } => {
+                let _dropped = b.fmt.pop() ?? .Marker
+                if b.fmt.len() == 0 {
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Finds the last active formatting entry named `name`, or NIL.
+pub fn fmt_index(b: Builder, name: str) -> u64 {
+    if b.fmt.len() == 0 {
+        return scraper.tree.NIL
+    }
+    let i = b.fmt.len() - 1
+    loop {
+        match b.fmt[i] {
+            .Marker => return scraper.tree.NIL
+            .Node { id } => {
+                if b.doc.nodes[id].name == name {
+                    return i
+                }
+            }
+        }
+        if i == 0 {
+            return scraper.tree.NIL
+        }
+        i -= 1
+    }
+}
+
+pub fn fmt_node(b: Builder, i: u64) -> u64 {
+    match b.fmt[i] {
+        .Marker => scraper.tree.NIL
+        .Node { id } => id
+    }
+}
+
+/// Removes the active-formatting entry at `i`.
+pub fn remove_fmt(mut b: Builder, i: u64) {
+    scraper.vecops.remove_at(mut b.fmt, i)
+}
+
+pub fn fmt_index_of_pub(b: Builder, id: u64) -> u64 { fmt_index_of(b, id) }
+
+/// The bookmark used by step 13 of the adoption agency algorithm.
+@derive(Copy)
+priv enum Bookmark {
+    Replace { id: u64 }
+    InsertAfter { id: u64 }
+}
+
+/// The adoption agency algorithm, following the HTML spec's
+/// `tree_builder::TreeBuilder::adoption_agency`.
+pub fn adoption(mut b: Builder, name: str) {
+    // 1.
+    let c = current(b)
+    if c != scraper.tree.NIL && b.doc.nodes[c].name == name && fmt_index_of(b, c) == scraper.tree.NIL {
+        let _dropped = b.stack.pop() ?? 0
+        return
+    }
+    // 2.-4.
+    let outer: u64 = 0
+    while outer < 8u64 {
+        // 5. The last formatting entry named `name` between the marker and the end.
+        let fi = fmt_index(b, name)
+        if fi == scraper.tree.NIL {
+            any_other_end_tag(mut b, name)
+            return
+        }
+        let fmt_elem = fmt_node(b, fi)
+        // 6. The formatting element must still be open.
+        let si = index_on_stack(b, fmt_elem)
+        if si == scraper.tree.NIL {
+            scraper.vecops.remove_at(mut b.fmt, fi)
+            return
+        }
+        // 7. It must be in scope.
+        if !has_in_scope_at(b, fmt_elem) {
+            return
+        }
+        // 9. The furthest block: the first special element above it.
+        let furthest = furthest_block(b, si)
+        if furthest == scraper.tree.NIL {
+            // 10. No furthest block: drop everything from the formatting element up
+            // and forget the formatting entry.
+            while b.stack.len() > si {
+                let _dropped = b.stack.pop() ?? 0
+            }
+            let fi2 = fmt_index_of(b, fmt_elem)
+            if fi2 != scraper.tree.NIL {
+                scraper.vecops.remove_at(mut b.fmt, fi2)
+            }
+            return
+        }
+        let furthest_block_node = b.stack[furthest]
+        // 11.
+        let common_ancestor = b.stack[si - 1]
+        // 12.
+        let bookmark = Bookmark.Replace { id: fmt_elem }
+        let mark = bookmark
+        // 13.
+        let node_index = furthest
+        let last_node = furthest_block_node
+        let current_mark = mark
+        // 13.1.
+        let inner: u64 = 0
+        let running = true
+        while running {
+            // 13.2.
+            inner += 1u64
+            // 13.3.
+            node_index -= 1
+            let node = b.stack[node_index]
+            // 13.4.
+            if node == fmt_elem {
+                running = false
+            } else if inner > 3u64 {
+                // 13.5.
+                let pos = fmt_index_of(b, node)
+                if pos != scraper.tree.NIL {
+                    scraper.vecops.remove_at(mut b.fmt, pos)
+                    if bookmark_ref(current_mark) > pos {
+                        current_mark = shift_mark(current_mark, pos)
+                    }
+                }
+                scraper.vecops.remove_at(mut b.stack, node_index)
+            } else {
+                // 13.6.
+                let nfi = fmt_index_of(b, node)
+                if nfi == scraper.tree.NIL {
+                    scraper.vecops.remove_at(mut b.stack, node_index)
+                } else {
+                    // 13.7.
+                    let new_element = clone_element_into(mut b, node, common_ancestor)
+                    b.stack[node_index] = new_element
+                    b.fmt[nfi] = .Node { id: new_element }
+                    // 13.8.
+                    if last_node == furthest_block_node {
+                        current_mark = .InsertAfter { id: new_element }
+                    }
+                    // 13.9.
+                    scraper.tree.detach(mut b.doc, last_node)
+                    scraper.tree.append(mut b.doc, new_element, last_node)
+                    // 13.10.
+                    last_node = new_element
+                }
+            }
+        }
+        // 14.
+        scraper.tree.detach(mut b.doc, last_node)
+        insert_with_override(mut b, common_ancestor, last_node)
+        // 15.
+        let new_element = clone_element_into(mut b, fmt_elem, common_ancestor)
+        // 16.
+        scraper.tree.reparent_children(mut b.doc, furthest_block_node, new_element)
+        // 17.
+        scraper.tree.append(mut b.doc, furthest_block_node, new_element)
+        // 18.
+        match current_mark {
+            .Replace { id } => {
+                let pos = fmt_index_of(b, id)
+                if pos != scraper.tree.NIL {
+                    b.fmt[pos] = .Node { id: new_element }
+                }
+            }
+            .InsertAfter { id } => {
+                let pos = fmt_index_of(b, id)
+                if pos != scraper.tree.NIL {
+                    scraper.vecops.insert_at(mut b.fmt, pos + 1, .Node { id: new_element })
+                }
+                let old = fmt_index_of(b, fmt_elem)
+                if old != scraper.tree.NIL {
+                    scraper.vecops.remove_at(mut b.fmt, old)
+                }
+            }
+        }
+        // 19.
+        remove_from_stack(mut b, fmt_elem)
+        let fb = index_on_stack(b, furthest_block_node)
+        if fb != scraper.tree.NIL {
+            scraper.vecops.insert_at(mut b.stack, fb + 1, new_element)
+        } else {
+            push(mut b, new_element)
+        }
+        // 20.
+        outer += 1u64
+    }
+}
+
+priv fn bookmark_ref(mark: Bookmark) -> u64 {
+    match mark {
+        .Replace { id } => id
+        .InsertAfter { id } => id
+    }
+}
+
+priv fn shift_mark(mark: Bookmark, removed: u64) -> Bookmark {
+    match mark {
+        .Replace { id } => .Replace { id: id }
+        .InsertAfter { id } => .InsertAfter { id: id }
+    }
+}
+
+/// Inserts `child` at `(parent, before)`, where `before == NIL` appends.
+pub fn insert_at(mut b: Builder, parent: u64, before: u64, child: u64) {
+    if before == scraper.tree.NIL {
+        scraper.tree.append(mut b.doc, parent, child)
+    } else {
+        scraper.tree.insert_before(mut b.doc, before, child)
+    }
+}
+
+/// The "appropriate place for inserting a node" for a specific override target,
+/// honouring foster parenting and template contents (used by the adoption
+/// agency's step 14).
+pub fn insert_with_override(mut b: Builder, target: u64, child: u64) {
+    let in_table = b.foster && (b.doc.nodes[target].name == "table"
+        || b.doc.nodes[target].name == "tbody" || b.doc.nodes[target].name == "tfoot"
+        || b.doc.nodes[target].name == "thead" || b.doc.nodes[target].name == "tr")
+    if !in_table {
+        // Insert into a template's contents fragment when the target is a
+        // `<template>` (the spec's appropriate-place-for-insertion).
+        scraper.tree.append(mut b.doc, content_target(b, target), child)
+        return
+    }
+    let ti = stack_index(b, "table")
+    if ti == scraper.tree.NIL {
+        scraper.tree.append(mut b.doc, b.stack[0], child)
+        return
+    }
+    let table = b.stack[ti]
+    let parent = b.doc.nodes[table].parent
+    if parent != scraper.tree.NIL {
+        scraper.tree.insert_before(mut b.doc, table, child)
+        return
+    }
+    if ti > 0 {
+        scraper.tree.append(mut b.doc, b.stack[ti - 1], child)
+        return
+    }
+    scraper.tree.append(mut b.doc, b.stack[0], child)
+}
+
+priv fn index_on_stack(b: Builder, id: u64) -> u64 {
+    let i = 0
+    while i < b.stack.len() {
+        if b.stack[i] == id {
+            return i
+        }
+        i += 1
+    }
+    scraper.tree.NIL
+}
+
+priv fn has_in_scope_at(b: Builder, id: u64) -> bool {
+    if b.stack.len() == 0 {
+        return false
+    }
+    let i = b.stack.len() - 1
+    loop {
+        if b.stack[i] == id {
+            return true
+        }
+        if is_scope_boundary(b, b.stack[i]) {
+            return false
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+/// Index of the first `special` element above stack index `si`, or NIL.
+priv fn furthest_block(b: Builder, si: u64) -> u64 {
+    let i = si + 1
+    while i < b.stack.len() {
+        if node_is_special(b, b.stack[i]) {
+            return i
+        }
+        i += 1
+    }
+    scraper.tree.NIL
+}
+
+priv fn fmt_index_of(b: Builder, id: u64) -> u64 {
+    if b.fmt.len() == 0 {
+        return scraper.tree.NIL
+    }
+    let i = b.fmt.len() - 1
+    loop {
+        match b.fmt[i] {
+            .Node { id: other } => {
+                if other == id {
+                    return i
+                }
+            }
+            .Marker => {}
+        }
+        if i == 0 {
+            return scraper.tree.NIL
+        }
+        i -= 1
+    }
+}
+
+/// Creates a fresh, detached element copying `id`'s tag and attributes.
+priv fn clone_element_into(mut b: Builder, id: u64, _parent: u64) -> u64 {
+    let name = name_at(b, id)
+    let attrs = b.doc.nodes[id].attrs.clone()
+    let newid = scraper.tree.orphan(mut b.doc, .Element)
+    scraper.tree.set_name(mut b.doc, newid, name)
+    for a in attrs {
+        scraper.tree.add_attr(mut b.doc, newid, a.name, a.value)
+    }
+    newid
+}
+
+priv fn remove_from_stack(mut b: Builder, id: u64) {
+    let pos = index_on_stack(b, id)
+    if pos != scraper.tree.NIL {
+        scraper.vecops.remove_at(mut b.stack, pos)
+    }
+}
+
+/// The "any other end tag" rule from "in body".
+pub fn any_other_end_tag(mut b: Builder, name: str) {
+    if b.stack.len() == 0 {
+        return
+    }
+    let i = b.stack.len() - 1
+    loop {
+        let node = b.stack[i]
+        if b.doc.nodes[node].ns == 0 && b.doc.nodes[node].name == name {
+            generate_implied(mut b, name)
+            pop_until(mut b, name)
+            return
+        }
+        if node_is_special(b, node) {
+            return
+        }
+        if i == 0 {
+            return
+        }
+        i -= 1
+    }
+}
+
+/// Closes an open `<p>` in button scope, inserting one if absent.
+pub fn close_p(mut b: Builder) {
+    if in_button_scope(b, "p") {
+        generate_implied(mut b, "p")
+        pop_until(mut b, "p")
+    }
+}
+
+/// Adds `attrs` to the element `id` when the name is not present yet.
+pub fn merge_attrs(mut b: Builder, id: u64, attrs: Vec<scraper.tree.Attr>) {
+    for a in attrs {
+        scraper.tree.add_attr(mut b.doc, id, a.name, a.value)
+    }
+}
+
+/// Resets the insertion mode after leaving a table/select context.
+pub fn reset_mode(mut b: Builder) {
+    if b.stack.len() == 0 {
+        b.mode = .InBody
+        return
+    }
+    let i = b.stack.len() - 1
+    loop {
+        let name = name_at(b, b.stack[i])
+        let last = i == 0
+        match name {
+            "select" => {
+                // InSelectInTable if a table is above.
+                let j = i + 1
+                let in_table = false
+                while j < b.stack.len() {
+                    let n2 = name_at(b, b.stack[j])
+                    if n2 == "table" {
+                        in_table = true
+                    }
+                    j += 1
+                }
+                b.mode = if in_table { .InSelectInTable } else { .InSelect }
+                return
+            }
+            "td" | "th" => {
+                if !last {
+                    b.mode = .InCell
+                    return
+                }
+            }
+            "tr" => {
+                b.mode = .InRow
+                return
+            }
+            "tbody" | "thead" | "tfoot" => {
+                b.mode = .InTableBody
+                return
+            }
+            "caption" => {
+                b.mode = .InCaption
+                return
+            }
+            "colgroup" => {
+                b.mode = .InColumnGroup
+                return
+            }
+            "table" => {
+                b.mode = .InTable
+                return
+            }
+            "template" => {
+                // The mode stored when the template was opened (the spec's
+                // `template_modes.last()`).
+                if b.template_modes.len() > 0 {
+                    b.mode = b.template_modes[b.template_modes.len() - 1]
+                } else {
+                    b.mode = .InBody
+                }
+                return
+            }
+            "head" => {
+                if !last {
+                    b.mode = .InHead
+                    return
+                }
+            }
+            "body" => {
+                b.mode = .InBody
+                return
+            }
+            "frameset" => {
+                b.mode = .InFrameset
+                return
+            }
+            "html" => {
+                // The fragment context is a body, so a fragment resets to InBody.
+                if last && b.fragment {
+                    b.mode = .InBody
+                    return
+                }
+                b.mode = if b.head == scraper.tree.NIL { .BeforeHead } else { .AfterHead }
+                return
+            }
+            _ => {}
+        }
+        if i == 0 {
+            b.mode = .InBody
+            return
+        }
+        i -= 1
+    }
+}
+
+test "stack helpers" {
+    let b = start("<p>x", false)
+    assert b.stack.len() == 0
+    assert current(b) == scraper.tree.NIL
+    assert current_name(b) == ""
+    assert stack_index(b, "p") == scraper.tree.NIL
+    assert !in_default_scope(b, "p")
+}
+
+test "implied end tags and scope" {
+    let _b = start("", false)
+    assert is_special("div")
+    assert is_special("table")
+    assert !is_special("span")
+    assert !is_special("a")
+}
+
+test "scope boundaries are namespace-aware" {
+    // Build a stack: html > div > svg > td, with the svg td in the SVG ns.
+    let b = start("", false)
+    let html = scraper.tree.create(mut b.doc, .Element, b.doc.root)
+    scraper.tree.set_name(mut b.doc, html, "html")
+    b.stack.push(html)
+    let div = scraper.tree.create(mut b.doc, .Element, html)
+    scraper.tree.set_name(mut b.doc, div, "div")
+    b.stack.push(div)
+    let svg = scraper.tree.create(mut b.doc, .Element, div)
+    scraper.tree.set_name(mut b.doc, svg, "svg")
+    scraper.tree.set_ns(mut b.doc, svg, 1)
+    b.stack.push(svg)
+    let td = scraper.tree.create(mut b.doc, .Element, svg)
+    scraper.tree.set_name(mut b.doc, td, "td")
+    scraper.tree.set_ns(mut b.doc, td, 1)
+    b.stack.push(td)
+    // The SVG `<td>` is not a default-scope boundary, so the div is in scope.
+    assert in_default_scope(b, "div")
+    // An SVG `<desc>` IS an HTML-integration boundary.
+    scraper.tree.set_name(mut b.doc, td, "desc")
+    assert !in_default_scope(b, "div")
+}
+
+test "node_is_special ignores foreign elements" {
+    let b = start("", false)
+    let html = scraper.tree.create(mut b.doc, .Element, b.doc.root)
+    scraper.tree.set_name(mut b.doc, html, "html")
+    let td = scraper.tree.create(mut b.doc, .Element, html)
+    scraper.tree.set_name(mut b.doc, td, "td")
+    scraper.tree.set_ns(mut b.doc, td, 1)
+    assert !node_is_special(b, td)
+    scraper.tree.set_ns(mut b.doc, td, 0)
+    assert node_is_special(b, td)
+}
+
+test "an HTML template owns a contents fragment" {
+    let b = start("", false)
+    let html = scraper.tree.create(mut b.doc, .Element, b.doc.root)
+    scraper.tree.set_name(mut b.doc, html, "html")
+    b.stack.push(html)
+    let tmpl = insert_element(mut b, "template", [])
+    let frag = template_contents(b, tmpl)
+    assert frag != scraper.tree.NIL
+    assert b.doc.nodes[frag].kind is .Fragment
+    // content_target maps a template to its fragment.
+    assert content_target(b, tmpl) == frag
+    // A foreign `<template>` (SVG) gets no fragment.
+    let svg_tmpl = insert_foreign(mut b, "template", [], 1, false)
+    assert template_contents(b, svg_tmpl) == scraper.tree.NIL
+    assert content_target(b, svg_tmpl) == svg_tmpl
+}

@@ -1,0 +1,2 @@
+<html><head></head><body><div style="color: red; background: blue" data-foo="bar" aria-label="test">styled</div>
+</body></html>

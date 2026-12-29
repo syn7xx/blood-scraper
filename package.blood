@@ -1,0 +1,6 @@
+Package {
+    name: "scraper"
+    version: "0.1.0"
+    entry: "scraper.main"
+    deps: [Dep { name: "html", source: .Blood }]
+}
